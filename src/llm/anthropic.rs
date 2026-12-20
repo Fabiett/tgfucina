@@ -1,0 +1,137 @@
+use super::{
+    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse, Role,
+};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Serialize)]
+struct AnthropicRequest {
+    model: String,
+    max_tokens: u32,
+    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    system: Option<String>,
+    messages: Vec<AnthropicMessage>,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct AnthropicResponse {
+    #[serde(default)]
+    content: Vec<AnthropicBlock>,
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicBlock {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct AnthropicUsage {
+    #[serde(default)]
+    input_tokens: u64,
+    #[serde(default)]
+    output_tokens: u64,
+}
+
+pub async fn complete(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    req: &LlmRequest,
+) -> Result<LlmResponse, LlmError> {
+    let url = format!("{base_url}/v1/messages");
+
+    let messages = req
+        .messages
+        .iter()
+        .map(|turn| AnthropicMessage {
+            role: match turn.role {
+                Role::User => "user".to_string(),
+                Role::Assistant => "assistant".to_string(),
+            },
+            content: turn.content.clone(),
+        })
+        .collect();
+
+    let payload = AnthropicRequest {
+        model: model.to_string(),
+        max_tokens: req.max_output_tokens,
+        temperature: req.temperature,
+        system: if req.system_prompt.trim().is_empty() {
+            None
+        } else {
+            Some(req.system_prompt.clone())
+        },
+        messages,
+    };
+
+    let resp = send_with_retry(|| {
+        http.post(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(&payload)
+    })
+    .await?;
+
+    let status = resp.status().as_u16();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+
+    if status >= 400 {
+        return Err(map_http_error("anthropic", model, status, &body));
+    }
+
+    let parsed: AnthropicResponse =
+        serde_json::from_str(&body).map_err(|e| LlmError::ProviderError {
+            provider: "anthropic".to_string(),
+            status,
+            message: format!("Failed to parse Anthropic JSON: {e}"),
+        })?;
+
+    let text = parsed
+        .content
+        .into_iter()
+        .filter(|b| b.kind == "text")
+        .map(|b| b.text)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string();
+
+    if text.is_empty() {
+        return Err(LlmError::EmptyResponse {
+            provider: "anthropic".to_string(),
+        });
+    }
+
+    let (prompt_tokens, completion_tokens, total_tokens) = match parsed.usage {
+        Some(u) => (
+            u.input_tokens,
+            u.output_tokens,
+            u.input_tokens.saturating_add(u.output_tokens),
+        ),
+        None => (0, 0, 0),
+    };
+
+    Ok(LlmResponse {
+        text,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    })
+}

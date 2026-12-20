@@ -1,0 +1,582 @@
+use super::DashboardState;
+use crate::db::ScriptUpdate;
+use crate::generator::{
+    generate_new_script, normalize_and_validate_cron, revise_existing_script,
+};
+use crate::sandbox::capabilities::{capability_warnings, parse_capabilities};
+use crate::sandbox::{validate_script, EntryPoint};
+use axum::{
+    extract::{Path, Query, State},
+    http::StatusCode,
+    response::{Html, IntoResponse},
+    Json,
+};
+use regex::Regex;
+use serde::Deserialize;
+use std::sync::Arc;
+
+const INDEX_HTML: &str = include_str!("index.html");
+
+pub async fn index_html() -> Html<&'static str> {
+    Html(INDEX_HTML)
+}
+
+pub async fn healthz(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    let uptime_secs = state.started_at.elapsed().as_secs();
+    let auth = state.auth.status().await;
+    let scripts = state.runner.db.list_scripts().await.unwrap_or_default();
+    let active_scripts = scripts.iter().filter(|s| s.status == "active").count();
+    let draft_scripts = scripts.iter().filter(|s| s.status == "draft").count();
+    let llm_summary = state.runner.db.llm_usage_summary().await.ok();
+
+    match state.runner.db.health_check().await {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "status": "ok",
+                "db": "ok",
+                "uptime_secs": uptime_secs,
+                "auth": auth,
+                "llm_provider": state.runner.llm.provider_name(),
+                "llm_model": state.runner.llm.model_name(),
+                "llm_configured": state.runner.llm.has_api_key(),
+                "scripts_total": scripts.len(),
+                "scripts_active": active_scripts,
+                "scripts_draft": draft_scripts,
+                "llm_usage": llm_summary,
+            })),
+        ),
+        Err(err) => {
+            tracing::error!(error = %err, "Health check failed");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "status": "degraded",
+                    "db": "error",
+                    "uptime_secs": uptime_secs,
+                })),
+            )
+        }
+    }
+}
+
+// ── Headless MTProto Auth Endpoints ──────────────────────────────────────
+
+pub async fn auth_status(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    let summary = state.auth.status().await;
+    (StatusCode::OK, Json(serde_json::to_value(summary).unwrap()))
+}
+
+#[derive(Deserialize)]
+pub struct PhoneBody {
+    pub phone: String,
+}
+
+pub async fn auth_phone(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<PhoneBody>,
+) -> impl IntoResponse {
+    match state.auth.request_code(&body.phone).await {
+        Ok(summary) => (StatusCode::OK, Json(serde_json::to_value(summary).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CodeBody {
+    pub code: String,
+}
+
+pub async fn auth_code(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<CodeBody>,
+) -> impl IntoResponse {
+    match state.auth.submit_code(&body.code).await {
+        Ok(summary) => (StatusCode::OK, Json(serde_json::to_value(summary).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasswordBody {
+    pub password: String,
+}
+
+pub async fn auth_password(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<PasswordBody>,
+) -> impl IntoResponse {
+    match state.auth.submit_password(&body.password).await {
+        Ok(summary) => (StatusCode::OK, Json(serde_json::to_value(summary).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Chats & Forum Topics ─────────────────────────────────────────────────
+
+pub async fn list_chats(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.runner.db.list_chats().await {
+        Ok(chats) => (StatusCode::OK, Json(serde_json::to_value(chats).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn refresh_chats(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.runner.tg.list_dialogs(150).await {
+        Ok(chats) => (StatusCode::OK, Json(serde_json::to_value(chats).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RefreshQuery {
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+pub async fn list_topics(
+    State(state): State<Arc<DashboardState>>,
+    Path(chat_id): Path<i64>,
+    Query(q): Query<RefreshQuery>,
+) -> impl IntoResponse {
+    if q.refresh {
+        if let Err(err) = state.runner.tg.list_forum_topics(chat_id, 100).await {
+            tracing::warn!(chat_id, error = %err, "Failed live forum topic fetch; falling back to cache");
+        }
+    }
+    match state.runner.db.list_topics(chat_id).await {
+        Ok(topics) => (StatusCode::OK, Json(serde_json::to_value(topics).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Scripts CRUD, Synthesis, Approval & Execution ────────────────────────
+
+pub async fn list_scripts(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.runner.db.list_scripts().await {
+        Ok(scripts) => {
+            let enriched: Vec<serde_json::Value> = scripts
+                .into_iter()
+                .map(|s| {
+                    let caps = parse_capabilities(&s.capabilities()).unwrap_or_default();
+                    let warnings = capability_warnings(&caps);
+                    serde_json::json!({
+                        "script": s,
+                        "capabilities": s.capabilities(),
+                        "warnings": warnings,
+                    })
+                })
+                .collect();
+            (StatusCode::OK, Json(serde_json::Value::Array(enriched)))
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn get_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.get_script(id).await {
+        Ok(Some(script)) => {
+            let caps = parse_capabilities(&script.capabilities()).unwrap_or_default();
+            let warnings = capability_warnings(&caps);
+            let revisions = state
+                .runner
+                .db
+                .list_script_revisions(id)
+                .await
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "script": script,
+                    "capabilities": script.capabilities(),
+                    "warnings": warnings,
+                    "revisions": revisions,
+                })),
+            )
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Script #{id} not found") })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct GenerateBody {
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub prompt: String,
+}
+
+pub async fn generate_script(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<GenerateBody>,
+) -> impl IntoResponse {
+    if body.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Prompt must not be empty" })),
+        );
+    }
+
+    match generate_new_script(
+        &state.runner.db,
+        &state.runner.llm,
+        body.chat_id,
+        body.thread_id,
+        &body.prompt,
+        state.runner.config.script_max_writes_per_run,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::CREATED, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ReviseBody {
+    pub instruction: String,
+}
+
+pub async fn revise_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<ReviseBody>,
+) -> impl IntoResponse {
+    if body.instruction.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Revision instruction must not be empty" })),
+        );
+    }
+
+    match revise_existing_script(&state.runner.db, &state.runner.llm, id, &body.instruction).await {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ManualUpdateBody {
+    pub name: String,
+    pub description: String,
+    pub code: String,
+    pub trigger_kind: String,
+    pub cron_expr: Option<String>,
+    pub match_regex: Option<String>,
+    pub capabilities: Vec<String>,
+    pub max_writes_per_run: Option<i64>,
+}
+
+pub async fn update_script_manual(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<ManualUpdateBody>,
+) -> impl IntoResponse {
+    let caps_set = match parse_capabilities(&body.capabilities) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    let normalized_cron = match body.cron_expr.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(expr) => match normalize_and_validate_cron(expr) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let clean_regex = match body.match_regex.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(re) => match Regex::new(re) {
+            Ok(_) => Some(re.to_string()),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Invalid match_regex: {err}") })),
+                );
+            }
+        },
+        None => None,
+    };
+
+    if let Err(err) = validate_script(&body.code, &body.trigger_kind).await {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        );
+    }
+
+    let existing = match state.runner.db.get_script(id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Script #{id} not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    let canonical_caps: Vec<String> = caps_set.iter().map(|c| c.as_str().to_string()).collect();
+    let upd = ScriptUpdate {
+        name: body.name.trim().to_string(),
+        description: body.description.trim().to_string(),
+        prompt: existing.prompt,
+        code: body.code,
+        trigger_kind: body.trigger_kind.trim().to_lowercase(),
+        cron_expr: normalized_cron,
+        match_regex: clean_regex,
+        capabilities: canonical_caps,
+        max_writes_per_run: body
+            .max_writes_per_run
+            .unwrap_or(existing.max_writes_per_run)
+            .clamp(1, 25),
+    };
+
+    match state.runner.db.revise_script(id, &upd).await {
+        Ok(script) => {
+            let warnings = capability_warnings(&caps_set);
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "script": script,
+                    "warnings": warnings,
+                })),
+            )
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn approve_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.approve_script(id).await {
+        Ok(script) => (StatusCode::OK, Json(serde_json::to_value(script).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn pause_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.set_script_status(id, "paused").await {
+        Ok(script) => (StatusCode::OK, Json(serde_json::to_value(script).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RunQuery {
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+pub async fn run_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Query(q): Query<RunQuery>,
+) -> impl IntoResponse {
+    let script = match state.runner.db.get_script(id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Script #{id} not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    if !q.dry_run && script.status != "active" {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": format!("Script #{id} has status '{}'; approve it before running live (or use dry_run=true)", script.status)
+            })),
+        );
+    }
+
+    let entry = match script.trigger_kind.as_str() {
+        "cron" => EntryPoint::OnSchedule,
+        _ => EntryPoint::Run,
+    };
+
+    match state
+        .runner
+        .execute_and_record(
+            &script,
+            entry,
+            if q.dry_run { "web_dry_run" } else { "web_manual" },
+            None,
+            q.dry_run,
+        )
+        .await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn delete_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.delete_script(id).await {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Script #{id} not found") })),
+        ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Runs & KV Inspector ──────────────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct LimitQuery {
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+}
+
+fn default_limit() -> i64 {
+    25
+}
+
+pub async fn list_script_runs(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match state.runner.db.list_script_runs(id, q.limit).await {
+        Ok(runs) => (StatusCode::OK, Json(serde_json::to_value(runs).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn list_script_kv(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.kv_list(id, None).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn delete_script_kv(
+    State(state): State<Arc<DashboardState>>,
+    Path((id, key)): Path<(i64, String)>,
+) -> impl IntoResponse {
+    match state.runner.db.kv_delete(id, &key).await {
+        Ok(deleted) => (StatusCode::OK, Json(serde_json::json!({ "deleted": deleted }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Admin Errors ─────────────────────────────────────────────────────────
+
+pub async fn admin_errors(
+    State(state): State<Arc<DashboardState>>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match state.runner.db.list_error_logs(q.limit).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn admin_clear_errors(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.runner.db.clear_error_logs().await {
+        Ok(cleared) => (StatusCode::OK, Json(serde_json::json!({ "cleared": cleared }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}

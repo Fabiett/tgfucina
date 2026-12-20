@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>tgforge — MTProto Userbot Scripting Studio</title>
+  <style>
+    :root {
+      --bg: #0c0f14;
+      --surface: #141923;
+      --surface-2: #1b2230;
+      --border: #263043;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #d4a359;
+      --ok: #3fb950;
+      --warn: #d29922;
+      --err: #f85149;
+      --blue: #58a6ff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 16px 64px; }
+    header {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
+    }
+    .brand h1 { margin: 0; font-size: 1.35rem; color: var(--accent); letter-spacing: 0.02em; }
+    .brand p { margin: 2px 0 0; font-size: 0.85rem; color: var(--muted); }
+    .nav { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    button {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 13px; border-radius: 8px; font-size: 0.85rem; cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); color: #101318; border-color: var(--accent); font-weight: 600; }
+    button.ok { background: rgba(63, 185, 80, 0.16); color: var(--ok); border-color: var(--ok); }
+    button.danger { background: rgba(248, 81, 73, 0.14); color: var(--err); border-color: var(--err); }
+    button.active { background: var(--accent); color: #101318; border-color: var(--accent); font-weight: 600; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border);
+      border-radius: 12px; padding: 16px; margin-bottom: 16px;
+    }
+    .card h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--text); }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .kpi .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi .val { font-size: 1.25rem; font-weight: 700; margin-top: 4px; }
+    label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 5px; }
+    input, select, textarea {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 9px 10px; font-size: 0.88rem; margin-bottom: 10px;
+      font-family: inherit;
+    }
+    textarea.code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.82rem; min-height: 220px; line-height: 1.45;
+    }
+    .pill {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.74rem;
+      border: 1px solid var(--border); background: var(--surface-2); margin-right: 4px; margin-bottom: 4px;
+    }
+    .pill.active { color: var(--ok); border-color: var(--ok); }
+    .pill.draft { color: var(--blue); border-color: var(--blue); }
+    .pill.paused { color: var(--muted); }
+    .pill.errored { color: var(--err); border-color: var(--err); }
+    .pill.warn { color: var(--warn); border-color: var(--warn); background: rgba(210, 153, 34, 0.14); }
+    .pill.danger { color: var(--err); border-color: var(--err); background: rgba(248, 81, 73, 0.14); }
+    .alert {
+      border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 0.85rem;
+      border: 1px solid var(--warn); background: rgba(210, 153, 34, 0.12); color: #f2cc60;
+    }
+    .alert.err { border-color: var(--err); background: rgba(248, 81, 73, 0.12); color: #ff7b72; }
+    .alert.ok { border-color: var(--ok); background: rgba(63, 185, 80, 0.12); color: #7ee787; }
+    .script-item {
+      border: 1px solid var(--border); background: var(--surface-2); border-radius: 10px;
+      padding: 12px; margin-bottom: 10px; cursor: pointer;
+    }
+    .script-item.selected { border-color: var(--accent); }
+    .script-item h3 { margin: 0 0 4px; font-size: 0.96rem; display: flex; justify-content: space-between; align-items: center; }
+    .muted { color: var(--muted); font-size: 0.82rem; }
+    pre {
+      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; overflow-x: auto; font-size: 0.8rem; margin: 8px 0;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .hidden { display: none !important; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="brand">
+        <h1>tgforge</h1>
+        <p>Hardened MTProto Userbot Scripting Studio · QuickJS Sandbox</p>
+      </div>
+      <div class="nav">
+        <button id="tabStudio" class="active" onclick="switchTab('studio')">Studio &amp; Scripts</button>
+        <button id="tabErrors" onclick="switchTab('errors')">Admin Errors</button>
+        <button onclick="refreshAll()">Refresh</button>
+      </div>
+    </header>
+
+    <div id="authBanner" class="card hidden"></div>
+    <div id="toastArea"></div>
+
+    <div class="kpis" id="kpis">
+      <div class="kpi"><div class="label">Telegram MTProto</div><div class="val" id="kpiAuth">—</div></div>
+      <div class="kpi"><div class="label">Scripts (Active / Draft)</div><div class="val" id="kpiScripts">—</div></div>
+      <div class="kpi"><div class="label">LLM Engine</div><div class="val" id="kpiLlm">—</div></div>
+      <div class="kpi"><div class="label">In-Script LLM (24h)</div><div class="val" id="kpiScriptLlm">—</div></div>
+    </div>
+
+    <div id="viewStudio">
+      <div class="card">
+        <h2>Prompt Studio — Generate Sandboxed Script</h2>
+        <div class="grid-2">
+          <div>
+            <label>Target Group / Channel</label>
+            <div class="row">
+              <select id="chatSelect" style="flex:1;margin-bottom:0" onchange="loadTopics(true)"></select>
+              <button onclick="refreshChats()">Sync Dialogs</button>
+            </div>
+          </div>
+          <div>
+            <label>Target Forum Topic / Thread (optional)</label>
+            <select id="topicSelect">
+              <option value="">Entire chat (all threads)</option>
+              <option value="0">General (thread 0)</option>
+            </select>
+          </div>
+        </div>
+        <div style="margin-top:10px">
+          <label>Natural-language instruction</label>
+          <textarea id="promptInput" rows="3" placeholder="e.g. Read the last 200 messages in this topic, score each user (1 pt/message + 2 pts/reaction, ignoring bots), save standings in KV, and post a formatted HTML top-10 leaderboard every Monday at 09:00 UTC."></textarea>
+        </div>
+        <div class="row">
+          <button class="primary" id="btnGenerate" onclick="generateScript()">Generate Draft Script</button>
+          <span class="muted">Scripts always start as <b>draft</b> — preview &amp; Dry Run before approving.</span>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>Scripts</h2>
+          <div id="scriptsList"><span class="muted">Loading…</span></div>
+        </div>
+
+        <div class="card" id="detailCard">
+          <h2>Script Inspector</h2>
+          <div id="scriptDetail"><span class="muted">Select a script to preview code, Dry Run, Approve, or inspect runs &amp; KV.</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="viewErrors" class="card hidden">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <h2 style="margin:0">Admin Error Logs</h2>
+        <button class="danger" onclick="clearErrors()">Clear All</button>
+      </div>
+      <div id="errorsTable"><span class="muted">Loading…</span></div>
+    </div>
+  </div>
+
+<script>
+let state = { health: null, chats: [], scripts: [], selectedId: null };
+
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+
+function toast(msg, kind = 'ok') {
+  const el = document.getElementById('toastArea');
+  el.innerHTML = `<div class="alert ${kind === 'err' ? 'err' : kind === 'warn' ? '' : 'ok'}">${esc(msg)}</div>`;
+  setTimeout(() => { if (el.innerHTML.includes(esc(msg))) el.innerHTML = ''; }, 7000);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+function switchTab(tab) {
+  document.getElementById('tabStudio').classList.toggle('active', tab === 'studio');
+  document.getElementById('tabErrors').classList.toggle('active', tab === 'errors');
+  document.getElementById('viewStudio').classList.toggle('hidden', tab !== 'studio');
+  document.getElementById('viewErrors').classList.toggle('hidden', tab !== 'errors');
+  if (tab === 'errors') loadErrors();
+}
+
+async function loadHealth() {
+  const h = await api('/healthz');
+  state.health = h;
+  const auth = h.auth || {};
+  document.getElementById('kpiAuth').textContent = auth.state === 'authorized'
+    ? `@${auth.user.username || auth.user.first_name}`
+    : (auth.state || 'unknown');
+  document.getElementById('kpiScripts').textContent = `${h.scripts_active} / ${h.scripts_draft}`;
+  document.getElementById('kpiLlm').textContent = `${h.llm_provider}/${h.llm_model}`;
+  const u = h.llm_usage || {};
+  document.getElementById('kpiScriptLlm').textContent = `${u.script_llm_calls_24h || 0} calls (${u.script_llm_tokens_24h || 0} tok)`;
+  renderAuthBanner(auth);
+}
+
+function renderAuthBanner(auth) {
+  const el = document.getElementById('authBanner');
+  if (!auth || auth.state === 'authorized') {
+    el.classList.add('hidden');
+    return;
+  }
+  el.classList.remove('hidden');
+  if (auth.state === 'disconnected') {
+    el.innerHTML = `<div class="alert err">MTProto client is not connected. Verify TG_API_ID / TG_API_HASH in .env.</div>`;
+    return;
+  }
+  if (auth.state === 'unauthorized') {
+    el.innerHTML = `<h2>Telegram MTProto Login (Headless Onboarding)</h2>
+      <p class="muted">Authorize your Telegram account. Session persists with 0600 permissions inside /data.</p>
+      <div class="row">
+        <input id="authPhone" placeholder="+15551234567" style="max-width:280px;margin:0" />
+        <button class="primary" onclick="submitPhone()">Send Login Code</button>
+      </div>`;
+  } else if (auth.state === 'awaiting_code') {
+    el.innerHTML = `<h2>Enter Telegram Login Code (${esc(auth.phone)})</h2>
+      <div class="row">
+        <input id="authCode" placeholder="12345" style="max-width:220px;margin:0" />
+        <button class="primary" onclick="submitCode()">Verify Code</button>
+      </div>`;
+  } else if (auth.state === 'awaiting_password') {
+    el.innerHTML = `<h2>Enter Telegram 2FA Password</h2>
+      <p class="muted">Hint: ${esc(auth.hint || 'none')}</p>
+      <div class="row">
+        <input id="authPassword" type="password" placeholder="2FA password" style="max-width:280px;margin:0" />
+        <button class="primary" onclick="submitPassword()">Complete Sign-In</button>
+      </div>`;
+  }
+}
+
+async function submitPhone() {
+  try {
+    await api('/api/auth/phone', { method: 'POST', body: JSON.stringify({ phone: document.getElementById('authPhone').value }) });
+    await loadHealth();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function submitCode() {
+  try {
+    await api('/api/auth/code', { method: 'POST', body: JSON.stringify({ code: document.getElementById('authCode').value }) });
+    toast('Telegram authorization successful!');
+    await refreshAll();
+  } catch (e) { toast(e.message, 'err'); }
+}
+async function submitPassword() {
+  try {
+    await api('/api/auth/password', { method: 'POST', body: JSON.stringify({ password: document.getElementById('authPassword').value }) });
+    toast('Telegram 2FA sign-in successful!');
+    await refreshAll();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function loadChats() {
+  const chats = await api('/api/chats');
+  state.chats = chats;
+  const sel = document.getElementById('chatSelect');
+  const prev = sel.value;
+  sel.innerHTML = chats.length
+    ? chats.map(c => `<option value="${c.chat_id}">${esc(c.title)} (${c.chat_type}${c.is_forum ? ', forum' : ''}) [${c.chat_id}]</option>`).join('')
+    : '<option value="">No chats cached — click Sync Dialogs</option>';
+  if (prev && chats.some(c => String(c.chat_id) === prev)) sel.value = prev;
+  if (sel.value) await loadTopics(false);
+}
+
+async function refreshChats() {
+  try {
+    await api('/api/chats/refresh', { method: 'POST' });
+    await loadChats();
+    toast('Synced Telegram dialogs.');
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function loadTopics(forceRefresh) {
+  const chatId = document.getElementById('chatSelect').value;
+  const sel = document.getElementById('topicSelect');
+  sel.innerHTML = '<option value="">Entire chat (all threads)</option><option value="0">General (thread 0)</option>';
+  if (!chatId) return;
+  try {
+    const topics = await api(`/api/chats/${chatId}/topics?refresh=${forceRefresh ? 'true' : 'false'}`);
+    for (const t of topics) {
+      if (t.thread_id === 0) continue;
+      sel.innerHTML += `<option value="${t.thread_id}">#${t.thread_id} — ${esc(t.title)}</option>`;
+    }
+  } catch (_) {}
+}
+
+async function generateScript() {
+  const chatId = Number(document.getElementById('chatSelect').value);
+  const topicRaw = document.getElementById('topicSelect').value;
+  const threadId = topicRaw === '' ? null : Number(topicRaw);
+  const prompt = document.getElementById('promptInput').value.trim();
+  if (!chatId || !prompt) return toast('Select a chat and enter a prompt.', 'err');
+  const btn = document.getElementById('btnGenerate');
+  btn.disabled = true; btn.textContent = 'Generating…';
+  try {
+    const res = await api('/api/scripts/generate', {
+      method: 'POST',
+      body: JSON.stringify({ chat_id: chatId, thread_id: threadId, prompt })
+    });
+    document.getElementById('promptInput').value = '';
+    toast(`Created draft script #${res.script.id} (${res.script.name})${res.repaired ? ' [auto-repaired]' : ''}. Run Dry Run before approving.`);
+    await loadScripts();
+    selectScript(res.script.id);
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    btn.disabled = false; btn.textContent = 'Generate Draft Script';
+  }
+}
+
+async function loadScripts() {
+  const list = await api('/api/scripts');
+  state.scripts = list;
+  const el = document.getElementById('scriptsList');
+  if (!list.length) {
+    el.innerHTML = '<span class="muted">No scripts yet. Use Prompt Studio above or send <code>.new</code> in Saved Messages.</span>';
+    return;
+  }
+  el.innerHTML = list.map(item => {
+    const s = item.script;
+    const caps = item.capabilities || [];
+    const hasLlm = caps.includes('llm_call');
+    const hasDel = caps.includes('delete_message');
+    return `<div class="script-item ${state.selectedId === s.id ? 'selected' : ''}" onclick="selectScript(${s.id})">
+      <h3>
+        <span>#${s.id} ${esc(s.name)} <span class="muted">v${s.version}</span></span>
+        <span class="pill ${esc(s.status)}">${esc(s.status)}</span>
+      </h3>
+      <div class="muted">${esc(s.description)}</div>
+      <div style="margin-top:6px">
+        <span class="pill">${esc(s.trigger_kind)}${s.cron_expr ? ' · ' + esc(s.cron_expr) : ''}</span>
+        <span class="pill">scope ${s.chat_id}${s.thread_id !== null ? ':' + s.thread_id : ''}</span>
+        ${hasLlm ? '<span class="pill warn">🤖 llm_call</span>' : ''}
+        ${hasDel ? '<span class="pill danger">🗑 delete_message</span>' : ''}
+      </div>
+    </div>`;
+  }).join('');
+}
+
+async function selectScript(id) {
+  state.selectedId = id;
+  loadScripts();
+  const detail = await api(`/api/scripts/${id}`);
+  const runs = await api(`/api/scripts/${id}/runs?limit=10`);
+  const kv = await api(`/api/scripts/${id}/kv`);
+  renderDetail(detail, runs, kv);
+}
+
+function renderDetail(detail, runs, kv) {
+  const s = detail.script;
+  const caps = detail.capabilities || [];
+  const warnings = detail.warnings || [];
+  const el = document.getElementById('scriptDetail');
+  const warnHtml = warnings.map(w => `<div class="alert">${esc(w)}</div>`).join('');
+  const capsHtml = caps.map(c => {
+    const cls = c === 'delete_message' ? 'danger' : c === 'llm_call' ? 'warn' : '';
+    return `<span class="pill ${cls}">${esc(c)}</span>`;
+  }).join('') || '<span class="muted">none</span>';
+
+  const runsHtml = runs.length ? runs.map(r => {
+    let actions = [];
+    try { actions = JSON.parse(r.actions_json || '[]'); } catch (_) {}
+    const llmTag = r.llm_calls > 0 ? `<span class="pill warn">🤖 ${r.llm_calls} LLM (${r.llm_tokens} tok)</span>` : '';
+    return `<div style="border-top:1px solid var(--border);padding:8px 0">
+      <div class="row" style="justify-content:space-between">
+        <div><b>Run #${r.id}</b> · ${esc(r.trigger_source)} ${r.dry_run ? '<span class="pill draft">DRY-RUN</span>' : ''} ${llmTag}</div>
+        <span class="pill ${r.status === 'ok' ? 'active' : 'errored'}">${esc(r.status)} · ${r.duration_ms}ms</span>
+      </div>
+      <div class="muted">${esc(r.created_at)}</div>
+      ${r.error_message ? `<pre style="border-color:var(--err);color:#ff7b72">${esc(r.error_message)}</pre>` : ''}
+      ${actions.length ? `<pre>${esc(JSON.stringify(actions, null, 2))}</pre>` : ''}
+      ${r.logs_text ? `<pre>${esc(r.logs_text)}</pre>` : ''}
+    </div>`;
+  }).join('') : '<span class="muted">No runs yet.</span>';
+
+  const kvHtml = kv.length ? `<table><thead><tr><th>Key</th><th>Value</th><th></th></tr></thead><tbody>` +
+    kv.map(k => `<tr><td><code>${esc(k.key)}</code></td><td><code>${esc(k.value_json)}</code></td><td><button class="danger" onclick="delKv(${s.id}, ${JSON.stringify(k.key)})">×</button></td></tr>`).join('') +
+    `</tbody></table>` : '<span class="muted">No KV keys stored.</span>';
+
+  el.innerHTML = `
+    <div class="row" style="justify-content:space-between;margin-bottom:8px">
+      <div><b>#${s.id} ${esc(s.name)}</b> (v${s.version}) <span class="pill ${esc(s.status)}">${esc(s.status)}</span></div>
+      <div class="muted">Scope: <code>${s.chat_id}${s.thread_id !== null ? ':' + s.thread_id : ''}</code></div>
+    </div>
+    <p class="muted" style="margin-top:0">${esc(s.description)}</p>
+    <div style="margin-bottom:10px">${capsHtml}</div>
+    ${warnHtml}
+    <div class="row" style="margin-bottom:12px">
+      <button onclick="runScript(${s.id}, true)">Dry Run (Safe)</button>
+      ${s.status !== 'active' ? `<button class="ok" onclick="approveScript(${s.id})">Approve &amp; Enable</button>` : `<button onclick="pauseScript(${s.id})">Pause</button>`}
+      <button class="primary" ${s.status !== 'active' ? 'disabled' : ''} onclick="runScript(${s.id}, false)">Run Live</button>
+      <button class="danger" onclick="deleteScript(${s.id})">Delete</button>
+    </div>
+    <label>JavaScript Source (editing saves a new draft requiring re-approval)</label>
+    <textarea id="editCode" class="code">${esc(s.code)}</textarea>
+    <div class="row" style="margin-bottom:14px">
+      <button onclick="saveManualCode(${s.id})">Save Manual Edit (Draft)</button>
+    </div>
+    <label>Revise with LLM</label>
+    <div class="row" style="margin-bottom:14px">
+      <input id="reviseInput" placeholder="e.g. Ignore bots and show top 5 only" style="flex:1;margin:0" />
+      <button onclick="reviseScript(${s.id})">Revise</button>
+    </div>
+    <h3 style="margin:12px 0 6px;font-size:0.95rem">Recent Runs</h3>
+    ${runsHtml}
+    <h3 style="margin:14px 0 6px;font-size:0.95rem">Script KV Store</h3>
+    ${kvHtml}
+  `;
+}
+
+async function runScript(id, dryRun) {
+  try {
+    const res = await api(`/api/scripts/${id}/run?dry_run=${dryRun ? 'true' : 'false'}`, { method: 'POST' });
+    const llmMsg = res.llm_calls > 0 ? ` | 🤖 ${res.llm_calls} LLM call(s), ${res.llm_tokens} tokens` : '';
+    toast(`${dryRun ? '[DRY-RUN]' : '[LIVE]'} ${res.ok ? 'Succeeded' : 'Failed'} in ${res.duration_ms}ms${llmMsg}`, res.ok ? 'ok' : 'err');
+    await selectScript(id);
+    await loadHealth();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function approveScript(id) {
+  try {
+    await api(`/api/scripts/${id}/approve`, { method: 'POST' });
+    toast(`Script #${id} approved and active.`);
+    await refreshAll();
+    await selectScript(id);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function pauseScript(id) {
+  try {
+    await api(`/api/scripts/${id}/pause`, { method: 'POST' });
+    toast(`Script #${id} paused.`);
+    await refreshAll();
+    await selectScript(id);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function deleteScript(id) {
+  if (!confirm(`Delete script #${id} and all its KV/history?`)) return;
+  try {
+    await api(`/api/scripts/${id}`, { method: 'DELETE' });
+    state.selectedId = null;
+    document.getElementById('scriptDetail').innerHTML = '<span class="muted">Script deleted.</span>';
+    toast(`Deleted script #${id}.`);
+    await refreshAll();
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function saveManualCode(id) {
+  const item = state.scripts.find(x => x.script.id === id);
+  if (!item) return;
+  const s = item.script;
+  try {
+    await api(`/api/scripts/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: s.name,
+        description: s.description,
+        code: document.getElementById('editCode').value,
+        trigger_kind: s.trigger_kind,
+        cron_expr: s.cron_expr,
+        match_regex: s.match_regex,
+        capabilities: item.capabilities,
+        max_writes_per_run: s.max_writes_per_run
+      })
+    });
+    toast(`Saved manual edit as new draft for #${id}. Re-approve to activate.`);
+    await refreshAll();
+    await selectScript(id);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function reviseScript(id) {
+  const instruction = document.getElementById('reviseInput').value.trim();
+  if (!instruction) return;
+  try {
+    await api(`/api/scripts/${id}/revise`, { method: 'POST', body: JSON.stringify({ instruction }) });
+    toast(`Revised script #${id} (now draft). Dry Run and re-approve.`);
+    await refreshAll();
+    await selectScript(id);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function delKv(id, key) {
+  try {
+    await api(`/api/scripts/${id}/kv/${encodeURIComponent(key)}`, { method: 'DELETE' });
+    await selectScript(id);
+  } catch (e) { toast(e.message, 'err'); }
+}
+
+async function loadErrors() {
+  const rows = await api('/api/admin/errors?limit=100');
+  const el = document.getElementById('errorsTable');
+  if (!rows.length) {
+    el.innerHTML = '<span class="muted">No errors logged.</span>';
+    return;
+  }
+  el.innerHTML = `<table><thead><tr><th>Time</th><th>Source</th><th>Script</th><th>Message</th></tr></thead><tbody>` +
+    rows.map(r => `<tr>
+      <td><code>${esc(r.created_at)}</code></td>
+      <td><code>${esc(r.source)}</code></td>
+      <td>${r.script_id ? '#' + r.script_id : '—'}</td>
+      <td><code>${esc(r.message)}</code></td>
+    </tr>`).join('') + `</tbody></table>`;
+}
+
+async function clearErrors() {
+  await api('/api/admin/errors/clear', { method: 'POST' });
+  toast('Cleared error logs.');
+  await loadErrors();
+}
+
+async function refreshAll() {
+  await loadHealth();
+  await loadChats();
+  await loadScripts();
+}
+
+if (location.pathname === '/admin/errors') switchTab('errors');
+refreshAll();
+</script>
+</body>
+</html>

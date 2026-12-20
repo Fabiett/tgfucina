@@ -1,0 +1,280 @@
+use anyhow::{Context, Result};
+use grammers_client::update::Update;
+use grammers_client::{Client, SenderPool};
+use grammers_mtsender::UpdatesConfiguration;
+use std::io::{self, Write};
+use std::sync::Arc;
+use std::time::Instant;
+use tgforge::commands;
+use tgforge::config::{Config, LogFormat};
+use tgforge::dashboard::{self, DashboardState};
+use tgforge::db::Db;
+use tgforge::llm::LlmClient;
+use tgforge::runner::Runner;
+use tgforge::scheduler;
+use tgforge::tg::{convert_grammers_message, AuthManager, FileSession, GrammersGateway, TgGateway};
+use tokio::sync::watch;
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let _ = dotenvy::dotenv();
+    let config = Config::from_env()?;
+    init_logging(config.log_format);
+
+    let cli_login_mode = std::env::args().nth(1).as_deref() == Some("login");
+
+    let db = Db::connect(&config.database_url).await?;
+    let llm = LlmClient::new(
+        &config.llm_provider,
+        config.llm_model.clone(),
+        config.llm_api_key.expose().to_string(),
+        config.llm_base_url.clone(),
+        config.http_force_ipv4,
+    )
+    .context("Failed to initialize LLM client")?;
+
+    if !llm.has_api_key() {
+        tracing::warn!(
+            provider = llm.provider_name(),
+            "LLM_API_KEY is empty — prompt-to-script generation will fail until configured"
+        );
+    }
+
+    // Open crash-safe 0600 file-backed MTProto session
+    let session = Arc::new(FileSession::open(&config.tg_session_path)?);
+    let pool = SenderPool::new(Arc::clone(&session), config.tg_api_id);
+    let client = Client::new(pool.handle);
+    let updates_rx = pool.updates;
+    let pool_runner = pool.runner;
+
+    // Drive MTProto network I/O in background
+    let pool_task = tokio::spawn(async move {
+        pool_runner.run().await;
+    });
+
+    if cli_login_mode {
+        run_cli_login(&client, config.tg_api_hash.expose()).await?;
+        pool_task.abort();
+        return Ok(());
+    }
+
+    let initially_authorized = client.is_authorized().await.unwrap_or(false);
+    let auth_manager = Arc::new(AuthManager::new(
+        Some(client.clone()),
+        config.tg_api_hash.expose().to_string(),
+        initially_authorized,
+    ));
+
+    let tg_gateway: Arc<dyn TgGateway> = Arc::new(GrammersGateway::new(
+        client.clone(),
+        db.clone(),
+        config.tg_write_rate_limit_per_min,
+    ));
+
+    let started_at = Instant::now();
+    let (shutdown_tx, mut shutdown_rx) = watch::channel(None);
+
+    let runner = Runner::new(
+        config.clone(),
+        db.clone(),
+        tg_gateway.clone(),
+        llm,
+        shutdown_tx,
+        started_at,
+    );
+
+    // Always start Tailscale Web Dashboard immediately (allows headless MTProto login if unauthorized)
+    let dashboard_state = Arc::new(DashboardState {
+        runner: runner.clone(),
+        auth: auth_manager.clone(),
+        started_at,
+    });
+    let dashboard_bind = config.dashboard_bind;
+    tokio::spawn(async move {
+        if let Err(err) = dashboard::serve(dashboard_bind, dashboard_state).await {
+            tracing::error!(error = %err, "Dashboard server exited with error");
+        }
+    });
+
+    // Wait until Telegram account is authorized (either existing session or via Web UI /api/auth/*)
+    let mut auth_rx = auth_manager.subscribe_authorized();
+    if !*auth_rx.borrow() {
+        tracing::info!(
+            addr = %dashboard_bind,
+            "Telegram MTProto session not authorized yet — open the Tailscale dashboard to sign in (or run `tgforge login`)"
+        );
+        tokio::select! {
+            _ = async {
+                while !*auth_rx.borrow() {
+                    if auth_rx.changed().await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+            } => {}
+            reason = wait_for_shutdown_signal() => {
+                tracing::info!(reason, "Shutdown signal received before authorization");
+                pool_task.abort();
+                return Ok(());
+            }
+        }
+    }
+
+    let me = tg_gateway.self_user().await?;
+    tracing::info!(
+        user_id = me.id,
+        username = ?me.username,
+        "Authorized MTProto userbot session"
+    );
+
+    // Cache dialogs once on startup so peers and update states are primed
+    if let Err(err) = tg_gateway.list_dialogs(150).await {
+        tracing::warn!(error = %err, "Initial dialog refresh failed");
+    }
+
+    // Start cron scheduler & maintenance tasks
+    scheduler::spawn_background_tasks(runner.clone());
+
+    // Notify Saved Messages that tgforge is online
+    commands::notify_online(&runner).await;
+
+    // Stream MTProto updates until shutdown signal or .restart command
+    let mut stream = client
+        .stream_updates(
+            updates_rx,
+            UpdatesConfiguration {
+                catch_up: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to start MTProto update stream: {e}"))?;
+
+    tracing::info!("MTProto update stream active");
+
+    let shutdown_reason: String = loop {
+        tokio::select! {
+            upd = stream.next() => {
+                match upd {
+                    Ok(Update::NewMessage(msg)) => {
+                        let converted = convert_grammers_message(&msg);
+                        runner.handle_incoming_message(converted, me.id).await;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Error reading MTProto update");
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    }
+                }
+            }
+            reason = wait_for_shutdown_signal() => {
+                break reason.to_string();
+            }
+            reason = wait_for_admin_shutdown(&mut shutdown_rx) => {
+                break reason;
+            }
+        }
+    };
+
+    tracing::info!(reason = %shutdown_reason, "Shutting down tgforge cleanly");
+    if let Err(err) = stream.sync_update_state().await {
+        tracing::warn!(error = %err, "Failed syncing MTProto update state on shutdown");
+    }
+    commands::notify_offline(&runner, &shutdown_reason).await;
+    pool_task.abort();
+    Ok(())
+}
+
+async fn run_cli_login(client: &Client, api_hash: &str) -> Result<()> {
+    if client.is_authorized().await? {
+        let me = client.get_me().await?;
+        println!(
+            "Already authorized as {} (id={})",
+            me.first_name().unwrap_or("User"),
+            me.id().bot_api_dialog_id().unwrap_or(0)
+        );
+        return Ok(());
+    }
+
+    let phone = prompt_line("Enter your Telegram phone number (with country code, e.g. +15551234567): ")?;
+    let token = client.request_login_code(&phone, api_hash).await?;
+    let code = prompt_line("Enter the login code Telegram sent you: ")?;
+
+    match client.sign_in(&token, &code).await {
+        Ok(user) => {
+            println!(
+                "Signed in as {}!",
+                user.first_name().unwrap_or("User")
+            );
+            Ok(())
+        }
+        Err(grammers_client::SignInError::PasswordRequired(pw_token)) => {
+            let hint = pw_token.hint().unwrap_or("none");
+            let pw = prompt_line(&format!("Enter your 2FA password (hint: {hint}): "))?;
+            let user = client.check_password(pw_token, pw.as_bytes()).await?;
+            println!(
+                "Signed in with 2FA as {}!",
+                user.first_name().unwrap_or("User")
+            );
+            Ok(())
+        }
+        Err(err) => Err(anyhow::anyhow!("Sign-in failed: {err}")),
+    }
+}
+
+fn prompt_line(prompt: &str) -> Result<String> {
+    print!("{prompt}");
+    io::stdout().flush()?;
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim().to_string())
+}
+
+async fn wait_for_admin_shutdown(rx: &mut watch::Receiver<Option<String>>) -> String {
+    loop {
+        if let Some(reason) = rx.borrow().clone() {
+            return reason;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+async fn wait_for_shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm =
+            signal(SignalKind::terminate()).expect("Failed to register SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT (Ctrl+C)",
+            _ = sigterm.recv() => "SIGTERM (container stop/restart)",
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT (Ctrl+C)"
+    }
+}
+
+fn init_logging(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("tgforge=info,grammers=warn,tower_http=info"));
+
+    match format {
+        LogFormat::Json => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().json().flatten_event(true))
+                .init();
+        }
+        LogFormat::Pretty => {
+            tracing_subscriber::registry()
+                .with(filter)
+                .with(tracing_subscriber::fmt::layer().compact())
+                .init();
+        }
+    }
+}

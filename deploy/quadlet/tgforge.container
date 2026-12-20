@@ -1,0 +1,45 @@
+# Hardened standalone tgforge Podman Quadlet:
+# - Dedicated isolated network (NO access to edge.network, CrowdSec, or podman.socket)
+# - Zero Linux capabilities, no-new-privileges, read-only rootfs, non-root UID 1000
+# - Outbound MTProto to Telegram DCs (zero public inbound ports required)
+# - Web dashboard bound strictly to the host Tailscale IP (fronted by Traefik)
+#
+# Install on VPS:
+#   sudo install -m 0644 tgforge-isolated.network /etc/containers/systemd/
+#   sudo install -m 0644 tgforge.container /etc/containers/systemd/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now tgforge.service
+
+[Unit]
+Description=tgforge MTProto Userbot Scripting Toolkit & Dashboard
+After=tailscaled.service network-online.target
+Wants=tailscaled.service network-online.target
+
+[Container]
+Image=ghcr.io/fabiett/tgforge:latest
+ContainerName=tgforge
+User=1000:1000
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+PidsLimit=64
+PodmanArgs=--memory=256m --cpus=0.5
+EnvironmentFile=/opt/stacks/tgforge/.env
+Environment=TZ=UTC
+Environment=DATABASE_URL=sqlite:///data/tgforge.db?mode=rwc
+Environment=TG_SESSION_PATH=/data/tgforge.session
+Environment=DASHBOARD_BIND=0.0.0.0:8080
+Environment=LOG_FORMAT=json
+# Replace <TAILSCALE_IPV4> with your VPS Tailscale IP (e.g. 100.x.y.z)
+PublishPort=<TAILSCALE_IPV4>:8091:8080
+Volume=/opt/stacks/tgforge/data:/data:rw
+Tmpfs=/tmp:size=64m,nosuid
+Network=tgforge-isolated.network
+Label=com.vps.service=tgforge
+Label=com.vps.isolation=strict
+
+[Service]
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
