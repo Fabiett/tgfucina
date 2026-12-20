@@ -142,10 +142,7 @@ async fn main() -> Result<()> {
     let mut stream = client
         .stream_updates(
             updates_rx,
-            UpdatesConfiguration {
-                catch_up: false,
-                ..Default::default()
-            },
+            UpdatesConfiguration { catch_up: false },
         )
         .await
         .map_err(|e| anyhow::anyhow!("Failed to start MTProto update stream: {e}"))?;
