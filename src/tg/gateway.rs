@@ -691,10 +691,10 @@ fn convert_raw_tl_message(
     let tl::enums::Message::Message(m) = raw else {
         return None;
     };
-    let sender_id = m.from_id.as_ref().and_then(|p| match p {
-        tl::enums::Peer::User(u) => Some(u.user_id),
-        tl::enums::Peer::Channel(c) => Some(-(1000000000000 + c.channel_id)),
-        tl::enums::Peer::Chat(c) => Some(-c.chat_id),
+    let sender_id = m.from_id.as_ref().map(|p| match p {
+        tl::enums::Peer::User(u) => u.user_id,
+        tl::enums::Peer::Channel(c) => -(1000000000000 + c.channel_id),
+        tl::enums::Peer::Chat(c) => -c.chat_id,
     });
     let (sender_name, sender_username, sender_is_bot) = sender_id
         .and_then(|id| users.get(&id).cloned())
