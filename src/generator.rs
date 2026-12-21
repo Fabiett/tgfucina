@@ -834,7 +834,8 @@ pub async fn revise_existing_script(
 
 /// Core self-coding, self-testing, and self-correcting harness loop:
 /// Generates JS -> validates schema/syntax -> executes synthetic empty & fixture tests
-/// + read-only dry-run -> automatically feeds any failure back to the LLM to self-correct.
+/// and read-only dry-run -> automatically feeds any failure back to the LLM to self-correct.
+///
 /// Persists live LLM CoT and detailed harness logs to `build_traces` at every step.
 #[allow(clippy::too_many_arguments)]
 async fn synthesize_and_verify_with_harness(
