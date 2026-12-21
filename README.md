@@ -32,40 +32,43 @@ flowchart LR
 - **MTProto Userbot (`grammers-client`)**:
   - Operates on any Telegram group, supergroup, channel, or **Forum Topic** your account belongs to — including reading historical messages and reactions (`messages.getReplies` for topic-scoped history).
   - Supports both interactive CLI login (`tgfucina login`) and **headless Tailscale Web UI login** (Phone → Code → optional 2FA Password) with atomic `0600` session persistence.
-- **Prompt-to-Script Synthesis & Self-Repair**:
-  - Describe what you want in plain language targeting a specific `chat_id` or `chat_id:thread_id` (via Web Studio or Saved Messages `.new`).
-  - Synthesizes ES2020 JavaScript via Gemini, OpenAI, Anthropic, OpenRouter, or custom OpenAI-compatible endpoints, validates syntax & entrypoints in a throwaway QuickJS runtime, and automatically self-repairs syntax errors.
-- **Preview → Dry Run → Explicit Approve Workflow**:
-  - Every generated, revised, or manually edited script starts in **`draft`** status.
-  - **Dry Run** executes real history reads while intercepting and simulating all Telegram writes (`sendMessage`, `editMessage`, `deleteMessage`, `react`), KV mutations, and `llm.complete()` calls.
-  - Scripts only run live after explicit owner approval (`.approve <id>` or Web UI).
-- **Hardened Per-Run QuickJS Sandbox**:
-  - Fresh `AsyncRuntime` + `AsyncContext` per execution with strict RAM cap (`16 MB` default), `512 KB` stack limit, wall-clock/interrupt timeout (`5s` hook / `30s` job), and concurrency semaphore.
-  - **Rust-enforced scope lock**: JavaScript cannot pass arbitrary `chat_id`s — every `tg.*` call is locked to the script's approved `(chat_id, thread_id)`.
-  - **Least-privilege capabilities**: `read_history`, `send_message`, `react`, `delete_message` (high-privilege warning), `kv_storage` (isolated per-script SQLite KV with quotas), and optional `llm_call` (**explicit AI cost warning**, daily per-script cap, and explicit audit logging on every call).
-  - **Account Safety**: Global MTProto write rate limiter, `FLOOD_WAIT` abort, and a 5-failure **circuit breaker** that auto-pauses misbehaving scripts and alerts Saved Messages.
+- **Interactive Proposal → Confirm / Steer / Deny → Self-Testing Harness**:
+  - Invoke `.new <idea>` in **any group, forum topic, or Saved Messages** (automatically reads any replied-to message for context and always replies in a **separate stamped message**).
+  - First produces a **natural-language proposal** (no code yet) that you can **Confirm** (`.ok`), **Steer** (`.steer <changes>`), or **Deny** (`.no`).
+  - On confirmation, synthesizes ES2020 JavaScript and runs a multi-stage **Self-Testing & Self-Correcting Harness** (static syntax/schema → synthetic empty-chat & fixture tests + Telegram HTML validation → live read-only dry-run), automatically repairing errors before presenting a verified **`draft`** for explicit `.approve`.
+- **Runtime Error Diagnosis & Versioned Fixes**:
+  - When a script exits with an error, `tgfucina` posts a **concise expandable error card** (`<blockquote expandable>`) in the group with an LLM root-cause diagnosis and proposed fix.
+  - Reply `.fix` (or accept in the Web Studio Fix Inbox) to run the patch through the self-test harness and bump the script version (`v1 → v2 → …`) with full revision history & rollback (`.versions` / `.rollback`).
+- **Hardened QuickJS Sandbox + Isolated Per-Script SQLite DB**:
+  - Fresh `AsyncRuntime` + `AsyncContext` per run (`16 MB` RAM, `512 KB` stack, strict timeouts, concurrency cap).
+  - **Per-sandbox lightweight SQLite database** (`db.exec` / `db.query` / `db.queryOne` backed by `/data/sandboxes/script_<id>.db`, hard size quota, isolated dry-run clone, blocked `ATTACH`/`PRAGMA`/`VACUUM`) alongside `kv.*`.
+  - **Strict non-impersonation & safety invariants** enforced in Rust:
+    - **No message deletion**: `delete_message` is permanently forbidden.
+    - **Recognizable bot messages**: Every outgoing message is automatically stamped in Rust with `⚒️ tgfucina` (or `⚒️ tgfucina · <script>`).
+    - **Bot-only reactions**: `tg.react(msgId)` strictly reacts with **`🤖`**.
+    - **No editing human messages**: `tg.editMessage` only permits editing messages previously sent by `tgfucina`.
+    - **Rust-enforced scope lock**: JS cannot pass arbitrary `chat_id`s.
 
 ---
 
-## Saved Messages Commands
+## Telegram Commands (Groups, Topics & Saved Messages)
 
-Send dot-commands in your own **Saved Messages**:
+Owner dot-commands work in **any group, forum topic, or Saved Messages** (non-owners are ignored; replies are always separate `⚒️ tgfucina`-stamped messages in the same chat/topic, and replying to a message feeds it as context):
 
 | Command | Description |
 | :--- | :--- |
 | `.help` | Command reference |
-| `.chats [filter]` | Sync & list Telegram dialogs with `chat_id` |
-| `.topics <chat_id>` | List Forum Topics (`chat_id:thread_id`) for a supergroup |
-| `.new <chat_id>[:thread_id] <prompt>` | Generate a new draft script via LLM |
-| `.revise <id> <instruction>` | Revise an existing script (resets to `draft`) |
-| `.show <id>` | Preview code, scope, capabilities & warnings |
-| `.dryrun <id>` | Execute safely with simulated writes |
-| `.approve <id>` | Approve & activate script |
-| `.run <id>` | Execute an approved script immediately |
-| `.pause <id>` / `.resume <id>` / `.delete <id>` | Lifecycle controls |
-| `.scripts` | List all scripts and statuses |
-| `.logs <id>` | Show recent runs, durations, errors & explicit LLM usage |
-| `.status` / `.errors` / `.restart` | Operational health, error log & graceful restart |
+| `.new <idea>` | Create a natural-language proposal (auto-targets current group/topic; in Saved Messages pass `<chat_id>[:thread_id] <idea>`) |
+| `.steer [id] <changes>` | Refine a pending proposal (reply to proposal card or pass ID) |
+| `.ok [id]` / `.no [id]` | Confirm proposal (runs self-testing harness) or deny/discard it |
+| `.approve [id]` | Activate a verified draft script |
+| `.fix [id]` / `.steerfix [id] <hint>` / `.dismiss [id]` | Accept (tests & bumps version), refine, or dismiss a runtime error fix |
+| `.versions <id>` / `.rollback <id> <ver>` | View version history or roll back to a previous version |
+| `.revise <id> <changes>` | Revise a script via LLM + self-test harness (bumps version to `draft`) |
+| `.dryrun <id>` / `.run <id>` | Dry-run safely (simulated writes, isolated DB) or run live |
+| `.show <id>` / `.scripts` / `.pause <id>` / `.delete <id>` | Inspect, list, pause, or delete scripts |
+| `.chats [filter]` / `.topics [chat_id]` | Sync & list dialogs and Forum Topics |
+| `.logs <id>` / `.status` / `.errors` / `.restart` | Execution logs, health & graceful restart |
 
 ---
 
@@ -74,11 +77,11 @@ Send dot-commands in your own **Saved Messages**:
 Scripts define top-level async entrypoints (`run(ctx)`, `onMessage(ctx)`, and/or `onSchedule(ctx)`):
 
 - `tg.getMessages({ limit?, offsetId?, minId?, sinceHours?, sinceUnix? })` *(requires `read_history`)*
-- `tg.searchMessages(query, limit?)` *(requires `read_history`)*
-- `tg.sendMessage(htmlText, { parseMode?, replyTo?, silent? })` *(requires `send_message`)*
-- `tg.editMessage(msgId, htmlText, { parseMode? })` *(requires `send_message`)*
-- `tg.deleteMessage(msgId)` *(requires `delete_message`)*
-- `tg.react(msgId, emoji)` *(requires `react`)*
+- `tg.getMessage(msgId)` / `tg.searchMessages(query, limit?)` *(requires `read_history`)*
+- `tg.sendMessage(htmlText, { parseMode?, replyTo?, silent? })` *(requires `send_message`; auto-stamped `⚒️ tgfucina · <script>`)*
+- `tg.editMessage(msgId, htmlText, { parseMode? })` *(requires `send_message`; restricted to bot-sent messages only)*
+- `tg.react(msgId)` *(requires `react`; strictly reacts with `🤖`)*
+- `db.exec(sql, params?)` / `db.query(sql, params?)` / `db.queryOne(sql, params?)` *(requires `db_storage`; isolated per-script SQLite DB)*
 - `kv.get(key)` / `kv.set(key, val)` / `kv.delete(key)` / `kv.list(prefix?)` / `kv.incr(key, delta?)` *(requires `kv_storage`)*
 - `llm.complete(prompt, { systemPrompt?, maxTokens?, temperature?, jsonMode? })` *(requires `llm_call`; daily capped & explicitly logged)*
 - `log.info(...)` / `log.warn(...)` / `log.error(...)` / `escapeHtml(str)`

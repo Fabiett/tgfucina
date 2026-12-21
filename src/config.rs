@@ -42,6 +42,9 @@ pub struct Config {
     pub tg_api_hash: SecretString,
     pub tg_session_path: PathBuf,
     pub database_url: String,
+    pub sandbox_db_dir: PathBuf,
+    pub script_db_max_mb: usize,
+    pub harness_max_attempts: usize,
     pub llm_provider: String,
     pub llm_model: String,
     pub llm_api_key: SecretString,
@@ -93,6 +96,13 @@ impl Config {
 
         let database_url = std::env::var("DATABASE_URL")
             .unwrap_or_else(|_| "sqlite:///data/tgfucina.db?mode=rwc".to_string());
+
+        let sandbox_db_dir = match std::env::var("SANDBOX_DB_DIR") {
+            Ok(v) if !v.trim().is_empty() => PathBuf::from(v.trim()),
+            _ => derive_sandbox_db_dir(&database_url),
+        };
+        let script_db_max_mb = env_parse("SCRIPT_DB_MAX_MB", 4usize)?.clamp(1, 32);
+        let harness_max_attempts = env_parse("HARNESS_MAX_ATTEMPTS", 3usize)?.clamp(1, 6);
 
         let llm_provider = std::env::var("LLM_PROVIDER")
             .unwrap_or_else(|_| "gemini".to_string())
@@ -161,6 +171,9 @@ impl Config {
             tg_api_hash: SecretString::new(tg_api_hash.trim().to_string()),
             tg_session_path,
             database_url,
+            sandbox_db_dir,
+            script_db_max_mb,
+            harness_max_attempts,
             llm_provider,
             llm_model,
             llm_api_key: SecretString::new(llm_api_key),
@@ -188,6 +201,9 @@ impl Config {
             tg_api_hash: SecretString::new("testhash".to_string()),
             tg_session_path: PathBuf::from("/tmp/tgfucina_test.session"),
             database_url: "sqlite::memory:".to_string(),
+            sandbox_db_dir: PathBuf::from("/tmp/tgfucina_test_sandboxes"),
+            script_db_max_mb: 4,
+            harness_max_attempts: 3,
             llm_provider: "gemini".to_string(),
             llm_model: "gemini-2.5-flash".to_string(),
             llm_api_key: SecretString::new("test-key".to_string()),
@@ -205,6 +221,22 @@ impl Config {
             http_force_ipv4: true,
             log_format: LogFormat::Pretty,
         }
+    }
+}
+
+pub fn derive_sandbox_db_dir(database_url: &str) -> PathBuf {
+    if database_url.contains(":memory:") {
+        return PathBuf::from("/tmp/tgfucina_sandboxes");
+    }
+    let stripped = database_url
+        .strip_prefix("sqlite://")
+        .or_else(|| database_url.strip_prefix("sqlite:"))
+        .unwrap_or(database_url);
+    let path_part = stripped.split('?').next().unwrap_or(stripped);
+    let p = PathBuf::from(path_part);
+    match p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("sandboxes"),
+        _ => PathBuf::from("./data/sandboxes"),
     }
 }
 

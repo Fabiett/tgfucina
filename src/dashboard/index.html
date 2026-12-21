@@ -1,548 +1,839 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>tgfucina — MTProto Userbot Scripting Studio</title>
-  <style>
-    :root {
-      --bg: #0c0f14;
-      --surface: #141923;
-      --surface-2: #1b2230;
-      --border: #263043;
-      --text: #e6edf7;
-      --muted: #8b9bb4;
-      --accent: #d4a359;
-      --ok: #3fb950;
-      --warn: #d29922;
-      --err: #f85149;
-      --blue: #58a6ff;
-    }
-    * { box-sizing: border-box; }
-    body {
-      margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
-      background: var(--bg);
-      color: var(--text);
-      line-height: 1.45;
-    }
-    .wrap { max-width: 1240px; margin: 0 auto; padding: 20px 16px 64px; }
-    header {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; margin-bottom: 18px; padding-bottom: 14px; border-bottom: 1px solid var(--border);
-    }
-    .brand h1 { margin: 0; font-size: 1.35rem; color: var(--accent); letter-spacing: 0.02em; }
-    .brand p { margin: 2px 0 0; font-size: 0.85rem; color: var(--muted); }
-    .nav { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-    button {
-      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-      padding: 7px 13px; border-radius: 8px; font-size: 0.85rem; cursor: pointer;
-    }
-    button:hover { border-color: var(--accent); }
-    button.primary { background: var(--accent); color: #101318; border-color: var(--accent); font-weight: 600; }
-    button.ok { background: rgba(63, 185, 80, 0.16); color: var(--ok); border-color: var(--ok); }
-    button.danger { background: rgba(248, 81, 73, 0.14); color: var(--err); border-color: var(--err); }
-    button.active { background: var(--accent); color: #101318; border-color: var(--accent); font-weight: 600; }
-    button:disabled { opacity: 0.5; cursor: not-allowed; }
-    .card {
-      background: var(--surface); border: 1px solid var(--border);
-      border-radius: 12px; padding: 16px; margin-bottom: 16px;
-    }
-    .card h2 { margin: 0 0 12px; font-size: 1.05rem; color: var(--text); }
-    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-    @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; margin-bottom: 16px; }
-    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
-    .kpi .label { font-size: 0.75rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-    .kpi .val { font-size: 1.25rem; font-weight: 700; margin-top: 4px; }
-    label { display: block; font-size: 0.82rem; color: var(--muted); margin-bottom: 5px; }
-    input, select, textarea {
-      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 9px 10px; font-size: 0.88rem; margin-bottom: 10px;
-      font-family: inherit;
-    }
-    textarea.code {
-      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      font-size: 0.82rem; min-height: 220px; line-height: 1.45;
-    }
-    .pill {
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.74rem;
-      border: 1px solid var(--border); background: var(--surface-2); margin-right: 4px; margin-bottom: 4px;
-    }
-    .pill.active { color: var(--ok); border-color: var(--ok); }
-    .pill.draft { color: var(--blue); border-color: var(--blue); }
-    .pill.paused { color: var(--muted); }
-    .pill.errored { color: var(--err); border-color: var(--err); }
-    .pill.warn { color: var(--warn); border-color: var(--warn); background: rgba(210, 153, 34, 0.14); }
-    .pill.danger { color: var(--err); border-color: var(--err); background: rgba(248, 81, 73, 0.14); }
-    .alert {
-      border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; font-size: 0.85rem;
-      border: 1px solid var(--warn); background: rgba(210, 153, 34, 0.12); color: #f2cc60;
-    }
-    .alert.err { border-color: var(--err); background: rgba(248, 81, 73, 0.12); color: #ff7b72; }
-    .alert.ok { border-color: var(--ok); background: rgba(63, 185, 80, 0.12); color: #7ee787; }
-    .script-item {
-      border: 1px solid var(--border); background: var(--surface-2); border-radius: 10px;
-      padding: 12px; margin-bottom: 10px; cursor: pointer;
-    }
-    .script-item.selected { border-color: var(--accent); }
-    .script-item h3 { margin: 0 0 4px; font-size: 0.96rem; display: flex; justify-content: space-between; align-items: center; }
-    .muted { color: var(--muted); font-size: 0.82rem; }
-    pre {
-      background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-      padding: 10px; overflow-x: auto; font-size: 0.8rem; margin: 8px 0;
-      white-space: pre-wrap; word-break: break-word;
-    }
-    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
-    .hidden { display: none !important; }
-    table { width: 100%; border-collapse: collapse; font-size: 0.83rem; }
-    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; }
-  </style>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>tgfucina — MTProto Scripting Studio</title>
+<style>
+  :root {
+    --bg: #0c0e13;
+    --panel: #141821;
+    --panel-2: #1b2130;
+    --border: #262f42;
+    --text: #e6ebf5;
+    --muted: #8b96ad;
+    --accent: #f59e0b;
+    --accent-dim: rgba(245, 158, 11, 0.14);
+    --ok: #22c55e;
+    --ok-dim: rgba(34, 197, 94, 0.14);
+    --err: #ef4444;
+    --err-dim: rgba(239, 68, 68, 0.14);
+    --info: #38bdf8;
+    --info-dim: rgba(56, 189, 248, 0.14);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 14px; line-height: 1.5;
+  }
+  header {
+    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+    gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border);
+    background: var(--panel); position: sticky; top: 0; z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+    border-radius: 999px; font-size: 12px; font-weight: 600;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  }
+  .pill.ok { background: var(--ok-dim); color: var(--ok); border-color: rgba(34,197,94,.3); }
+  .pill.warn { background: var(--accent-dim); color: var(--accent); border-color: rgba(245,158,11,.35); }
+  .pill.err { background: var(--err-dim); color: var(--err); border-color: rgba(239,68,68,.35); }
+  .pill.info { background: var(--info-dim); color: var(--info); border-color: rgba(56,189,248,.35); }
+  nav {
+    display: flex; gap: 6px; padding: 10px 20px; background: var(--panel);
+    border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  }
+  .tab-btn {
+    background: transparent; color: var(--muted); border: 1px solid transparent;
+    padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  .tab-btn.active { background: var(--panel-2); color: var(--text); border-color: var(--border); }
+  .tab-btn .cnt {
+    margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 11px;
+    background: var(--accent-dim); color: var(--accent);
+  }
+  main { max-width: 1260px; margin: 0 auto; padding: 18px 20px 60px; }
+  .tab-pane { display: none; }
+  .tab-pane.active { display: block; }
+  .grid-2 { display: grid; grid-template-columns: 360px 1fr; gap: 16px; align-items: start; }
+  @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+  .card {
+    background: var(--panel); border: 1px solid var(--border);
+    border-radius: 10px; padding: 16px; margin-bottom: 14px;
+  }
+  .card h2, .card h3 { margin: 0 0 10px; font-size: 15px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 600; }
+  input, select, textarea {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 8px 10px; font-family: inherit; font-size: 13px;
+  }
+  textarea.code { font-family: var(--mono); font-size: 12px; min-height: 220px; line-height: 1.45; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    padding: 7px 12px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 12.5px;
+  }
+  button:hover { border-color: #3f4d6b; }
+  button.primary { background: var(--accent); color: #111; border-color: var(--accent); }
+  button.ok { background: var(--ok-dim); color: var(--ok); border-color: rgba(34,197,94,.4); }
+  button.danger { background: var(--err-dim); color: var(--err); border-color: rgba(239,68,68,.4); }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .list-item {
+    padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+    background: var(--bg); margin-bottom: 8px; cursor: pointer;
+  }
+  .list-item.selected { border-color: var(--accent); background: #141720; }
+  .muted { color: var(--muted); font-size: 12px; }
+  pre {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
+    padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 12px; margin: 8px 0;
+  }
+  details {
+    border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px;
+    background: var(--bg); margin-top: 8px;
+  }
+  details summary { cursor: pointer; font-weight: 600; font-size: 12.5px; color: var(--info); }
+  .banner {
+    padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 13px;
+    border: 1px solid var(--border); background: var(--panel-2);
+  }
+  .banner.err { background: var(--err-dim); border-color: rgba(239,68,68,.4); color: #fecaca; }
+  .banner.ok { background: var(--ok-dim); border-color: rgba(34,197,94,.4); color: #bbf7d0; }
+  .banner.warn { background: var(--accent-dim); border-color: rgba(245,158,11,.4); color: #fde68a; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+  th, td {
+    text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border);
+    font-family: var(--mono); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  th { color: var(--muted); font-family: var(--sans); }
+  .caps-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+  .cap-chip {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
+    padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg);
+  }
+  .cap-chip input { width: auto; margin: 0; }
+  .proposal-body {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px; margin: 10px 0; white-space: pre-line; font-size: 13px;
+  }
+  .check-row {
+    display: flex; justify-content: space-between; align-items: center;
+    padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 12.5px;
+  }
+</style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div class="brand">
-        <h1>tgfucina</h1>
-        <p>Hardened MTProto Userbot Scripting Studio · QuickJS Sandbox</p>
-      </div>
-      <div class="nav">
-        <button id="tabStudio" class="active" onclick="switchTab('studio')">Studio &amp; Scripts</button>
-        <button id="tabErrors" onclick="switchTab('errors')">Admin Errors</button>
-        <button onclick="refreshAll()">Refresh</button>
-      </div>
-    </header>
+<header>
+  <div class="brand">
+    <span style="font-size:20px">⚒️</span>
+    <h1>tgfucina</h1>
+    <span class="pill" id="authPill">Checking auth…</span>
+    <span class="pill info" id="llmPill">LLM…</span>
+  </div>
+  <div class="row">
+    <span class="pill" id="statsPill">Loading…</span>
+    <button onclick="refreshAll()">↻ Refresh</button>
+  </div>
+</header>
 
-    <div id="authBanner" class="card hidden"></div>
-    <div id="toastArea"></div>
+<nav>
+  <button class="tab-btn active" data-tab="workshop" onclick="switchTab('workshop')">
+    📋 Workshop (Propose → Test) <span class="cnt" id="cntProposals">0</span>
+  </button>
+  <button class="tab-btn" data-tab="scripts" onclick="switchTab('scripts')">
+    📜 Scripts &amp; Versions <span class="cnt" id="cntScripts">0</span>
+  </button>
+  <button class="tab-btn" data-tab="fixes" onclick="switchTab('fixes')">
+    🛠️ Fix Inbox <span class="cnt" id="cntFixes">0</span>
+  </button>
+  <button class="tab-btn" data-tab="db" onclick="switchTab('db')">
+    🗄️ Sandbox DB &amp; Logs
+  </button>
+</nav>
 
-    <div class="kpis" id="kpis">
-      <div class="kpi"><div class="label">Telegram MTProto</div><div class="val" id="kpiAuth">—</div></div>
-      <div class="kpi"><div class="label">Scripts (Active / Draft)</div><div class="val" id="kpiScripts">—</div></div>
-      <div class="kpi"><div class="label">LLM Engine</div><div class="val" id="kpiLlm">—</div></div>
-      <div class="kpi"><div class="label">In-Script LLM (24h)</div><div class="val" id="kpiScriptLlm">—</div></div>
+<main>
+  <div id="toast" style="display:none"></div>
+
+  <!-- Headless MTProto Auth Card (shown when not yet authorized) -->
+  <div id="authCard" class="card" style="display:none">
+    <h2>🔐 Telegram MTProto Login</h2>
+    <p class="muted">Authorize your Telegram account headlessly over Tailscale. Session is saved atomically with mode <code>0600</code>.</p>
+    <div id="authStepPhone" class="row">
+      <input id="phoneInput" placeholder="+39 333 1234567" style="max-width:260px" />
+      <button class="primary" onclick="submitPhone()">Send Code</button>
     </div>
-
-    <div id="viewStudio">
-      <div class="card">
-        <h2>Prompt Studio — Generate Sandboxed Script</h2>
-        <div class="grid-2">
-          <div>
-            <label>Target Group / Channel</label>
-            <div class="row">
-              <select id="chatSelect" style="flex:1;margin-bottom:0" onchange="loadTopics(true)"></select>
-              <button onclick="refreshChats()">Sync Dialogs</button>
-            </div>
-          </div>
-          <div>
-            <label>Target Forum Topic / Thread (optional)</label>
-            <select id="topicSelect">
-              <option value="">Entire chat (all threads)</option>
-              <option value="0">General (thread 0)</option>
-            </select>
-          </div>
-        </div>
-        <div style="margin-top:10px">
-          <label>Natural-language instruction</label>
-          <textarea id="promptInput" rows="3" placeholder="e.g. Read the last 200 messages in this topic, score each user (1 pt/message + 2 pts/reaction, ignoring bots), save standings in KV, and post a formatted HTML top-10 leaderboard every Monday at 09:00 UTC."></textarea>
-        </div>
-        <div class="row">
-          <button class="primary" id="btnGenerate" onclick="generateScript()">Generate Draft Script</button>
-          <span class="muted">Scripts always start as <b>draft</b> — preview &amp; Dry Run before approving.</span>
-        </div>
-      </div>
-
-      <div class="grid-2">
-        <div class="card">
-          <h2>Scripts</h2>
-          <div id="scriptsList"><span class="muted">Loading…</span></div>
-        </div>
-
-        <div class="card" id="detailCard">
-          <h2>Script Inspector</h2>
-          <div id="scriptDetail"><span class="muted">Select a script to preview code, Dry Run, Approve, or inspect runs &amp; KV.</span></div>
-        </div>
-      </div>
+    <div id="authStepCode" class="row" style="display:none;margin-top:8px">
+      <input id="codeInput" placeholder="Telegram login code" style="max-width:200px" />
+      <button class="primary" onclick="submitCode()">Verify Code</button>
     </div>
-
-    <div id="viewErrors" class="card hidden">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <h2 style="margin:0">Admin Error Logs</h2>
-        <button class="danger" onclick="clearErrors()">Clear All</button>
-      </div>
-      <div id="errorsTable"><span class="muted">Loading…</span></div>
+    <div id="authStepPass" class="row" style="display:none;margin-top:8px">
+      <input id="passInput" type="password" placeholder="2FA Cloud Password" style="max-width:260px" />
+      <button class="primary" onclick="submitPassword()">Submit 2FA</button>
+      <span class="muted" id="passHint"></span>
     </div>
   </div>
 
+  <!-- TAB 1: WORKSHOP -->
+  <section id="tab-workshop" class="tab-pane active">
+    <div class="grid-2">
+      <div class="card">
+        <h2>1. Describe What You Want</h2>
+        <p class="muted">First, the LLM writes a plain-language proposal (no code yet). You can <b>Confirm</b>, <b>Steer</b>, or <b>Deny</b>. On confirm, the self-testing harness builds, runs synthetic + dry-run tests, and self-repairs automatically.</p>
+        <label>Target Chat <button style="padding:2px 7px;margin-left:6px" onclick="refreshChats()">Sync Dialogs</button></label>
+        <select id="propChat" onchange="loadTopicsFor('propChat','propTopic')"></select>
+        <label>Target Forum Topic (optional)</label>
+        <select id="propTopic"><option value="">Entire chat (all topics)</option></select>
+        <label>Reference Message ID (optional reply context)</label>
+        <input id="propReplyId" type="number" placeholder="e.g. 12345" />
+        <label>What should this script do?</label>
+        <textarea id="propPrompt" rows="4" placeholder="e.g. Track daily ideas posted in this topic in its own SQLite DB and summarize top contributors every Friday at 18:00 UTC."></textarea>
+        <div class="row" style="margin-top:10px">
+          <button class="primary" id="btnPropose" onclick="createProposal()">📋 Create Proposal</button>
+        </div>
+        <p class="muted" style="margin-top:10px">
+          Safety invariants enforced by Rust: <b>no message deletion</b>, reactions are strictly <b>🤖</b>, every outgoing message is stamped <code>⚒️ tgfucina</code>, and scripts can only edit their own messages.
+        </p>
+      </div>
+
+      <div>
+        <div class="card">
+          <h2>2. Proposals &amp; Harness Results</h2>
+          <div id="harnessResultBox" style="display:none"></div>
+          <div id="proposalsList"><p class="muted">No proposals yet.</p></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: SCRIPTS & VERSIONS -->
+  <section id="tab-scripts" class="tab-pane">
+    <div class="grid-2">
+      <div class="card">
+        <h2>Scripts</h2>
+        <div id="scriptsList"><p class="muted">No scripts yet.</p></div>
+      </div>
+      <div class="card" id="scriptDetail">
+        <p class="muted">Select a script to inspect code, version history, runs, or approve/test it.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: FIX INBOX -->
+  <section id="tab-fixes" class="tab-pane">
+    <div class="card">
+      <h2>🛠️ Runtime Error Diagnosis &amp; Proposed Fixes</h2>
+      <p class="muted">When a script exits with an error, <code>tgfucina</code> prints a concise expandable error in the group and asks the LLM to diagnose and propose a fix. Accepting a fix runs the self-test harness and saves a new version (<code>vN+1</code>).</p>
+      <div id="fixesList"><p class="muted">No runtime fix proposals yet.</p></div>
+    </div>
+  </section>
+
+  <!-- TAB 4: SANDBOX DB & LOGS -->
+  <section id="tab-db" class="tab-pane">
+    <div class="grid-2">
+      <div class="card">
+        <h2>🗄️ Per-Sandbox SQLite Explorer</h2>
+        <label>Select Script</label>
+        <select id="dbScriptSelect" onchange="loadSandboxDb()"></select>
+        <div id="dbStatsBox" style="margin-top:10px"></div>
+        <div id="dbTablesList" style="margin-top:10px"></div>
+        <div class="row" style="margin-top:12px">
+          <button onclick="loadSandboxDb()">↻ Reload DB</button>
+          <button class="danger" onclick="resetSandboxDb()">Reset Sandbox DB</button>
+        </div>
+      </div>
+      <div>
+        <div class="card">
+          <h3>Read-Only SQL Query (<code>SELECT</code> / <code>WITH</code>)</h3>
+          <textarea id="dbSqlInput" class="code" style="min-height:80px" placeholder="SELECT * FROM sqlite_master;"></textarea>
+          <div class="row" style="margin-top:8px">
+            <button class="primary" onclick="runSandboxQuery()">▶ Run SELECT</button>
+          </div>
+          <div id="dbQueryOut" style="overflow-x:auto"></div>
+        </div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between">
+            <h3>System Error Logs</h3>
+            <button class="danger" onclick="clearErrors()">Clear Logs</button>
+          </div>
+          <div id="errorLogsBox"><p class="muted">Loading…</p></div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
 <script>
-let state = { health: null, chats: [], scripts: [], selectedId: null };
+let state = { chats: [], scripts: [], proposals: [], fixes: [], selectedScriptId: null };
 
 function esc(s) {
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
-function toast(msg, kind = 'ok') {
-  const el = document.getElementById('toastArea');
-  el.innerHTML = `<div class="alert ${kind === 'err' ? 'err' : kind === 'warn' ? '' : 'ok'}">${esc(msg)}</div>`;
-  setTimeout(() => { if (el.innerHTML.includes(esc(msg))) el.innerHTML = ''; }, 7000);
+function showToast(msg, kind = 'ok') {
+  const el = document.getElementById('toast');
+  el.className = 'banner ' + kind;
+  el.innerHTML = msg;
+  el.style.display = 'block';
+  setTimeout(() => { el.style.display = 'none'; }, 7000);
 }
 
-async function api(path, opts = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+function switchTab(name) {
+  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
+  document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
+  if (name === 'db') { loadSandboxDb(); loadErrors(); }
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
     ...opts,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
   return data;
 }
 
-function switchTab(tab) {
-  document.getElementById('tabStudio').classList.toggle('active', tab === 'studio');
-  document.getElementById('tabErrors').classList.toggle('active', tab === 'errors');
-  document.getElementById('viewStudio').classList.toggle('hidden', tab !== 'studio');
-  document.getElementById('viewErrors').classList.toggle('hidden', tab !== 'errors');
-  if (tab === 'errors') loadErrors();
+async function refreshAll() {
+  try {
+    const [health, chats, scripts, proposals, fixes] = await Promise.all([
+      api('/healthz'),
+      api('/api/chats'),
+      api('/api/scripts'),
+      api('/api/proposals?limit=50'),
+      api('/api/fixes?limit=50'),
+    ]);
+    state.chats = chats;
+    state.scripts = scripts;
+    state.proposals = proposals;
+    state.fixes = fixes;
+
+    renderHealth(health);
+    renderChatSelectors();
+    renderProposals();
+    renderScriptsList();
+    renderFixes();
+    renderDbSelector();
+    if (state.selectedScriptId) await selectScript(state.selectedScriptId);
+  } catch (e) {
+    showToast('Refresh failed: ' + esc(e.message), 'err');
+  }
 }
 
-async function loadHealth() {
-  const h = await api('/healthz');
-  state.health = h;
-  const auth = h.auth || {};
-  document.getElementById('kpiAuth').textContent = auth.state === 'authorized'
-    ? `@${auth.user.username || auth.user.first_name}`
-    : (auth.state || 'unknown');
-  document.getElementById('kpiScripts').textContent = `${h.scripts_active} / ${h.scripts_draft}`;
-  document.getElementById('kpiLlm').textContent = `${h.llm_provider}/${h.llm_model}`;
-  const u = h.llm_usage || {};
-  document.getElementById('kpiScriptLlm').textContent = `${u.script_llm_calls_24h || 0} calls (${u.script_llm_tokens_24h || 0} tok)`;
-  renderAuthBanner(auth);
-}
-
-function renderAuthBanner(auth) {
-  const el = document.getElementById('authBanner');
-  if (!auth || auth.state === 'authorized') {
-    el.classList.add('hidden');
-    return;
+function renderHealth(h) {
+  const authPill = document.getElementById('authPill');
+  const authCard = document.getElementById('authCard');
+  const st = h.auth?.state || 'disconnected';
+  if (st === 'authorized') {
+    authPill.className = 'pill ok';
+    authPill.textContent = '✓ ' + (h.auth.user?.first_name || 'Authorized');
+    authCard.style.display = 'none';
+  } else {
+    authPill.className = 'pill warn';
+    authPill.textContent = 'Auth: ' + st;
+    authCard.style.display = 'block';
+    document.getElementById('authStepCode').style.display = st === 'awaiting_code' ? 'flex' : 'none';
+    document.getElementById('authStepPass').style.display = st === 'awaiting_password' ? 'flex' : 'none';
+    if (h.auth?.hint) document.getElementById('passHint').textContent = 'Hint: ' + h.auth.hint;
   }
-  el.classList.remove('hidden');
-  if (auth.state === 'disconnected') {
-    el.innerHTML = `<div class="alert err">MTProto client is not connected. Verify TG_API_ID / TG_API_HASH in .env.</div>`;
-    return;
-  }
-  if (auth.state === 'unauthorized') {
-    el.innerHTML = `<h2>Telegram MTProto Login (Headless Onboarding)</h2>
-      <p class="muted">Authorize your Telegram account. Session persists with 0600 permissions inside /data.</p>
-      <div class="row">
-        <input id="authPhone" placeholder="+15551234567" style="max-width:280px;margin:0" />
-        <button class="primary" onclick="submitPhone()">Send Login Code</button>
-      </div>`;
-  } else if (auth.state === 'awaiting_code') {
-    el.innerHTML = `<h2>Enter Telegram Login Code (${esc(auth.phone)})</h2>
-      <div class="row">
-        <input id="authCode" placeholder="12345" style="max-width:220px;margin:0" />
-        <button class="primary" onclick="submitCode()">Verify Code</button>
-      </div>`;
-  } else if (auth.state === 'awaiting_password') {
-    el.innerHTML = `<h2>Enter Telegram 2FA Password</h2>
-      <p class="muted">Hint: ${esc(auth.hint || 'none')}</p>
-      <div class="row">
-        <input id="authPassword" type="password" placeholder="2FA password" style="max-width:280px;margin:0" />
-        <button class="primary" onclick="submitPassword()">Complete Sign-In</button>
-      </div>`;
-  }
+  document.getElementById('llmPill').textContent = (h.llm_provider || '?') + ' / ' + (h.llm_model || '?');
+  document.getElementById('statsPill').textContent =
+    `${h.scripts_active || 0} active · ${h.scripts_draft || 0} draft · ${h.uptime_secs || 0}s`;
+  document.getElementById('cntProposals').textContent = h.pending_proposals || 0;
+  document.getElementById('cntScripts').textContent = h.scripts_total || 0;
+  document.getElementById('cntFixes').textContent = h.pending_fixes || 0;
 }
 
 async function submitPhone() {
   try {
-    await api('/api/auth/phone', { method: 'POST', body: JSON.stringify({ phone: document.getElementById('authPhone').value }) });
-    await loadHealth();
-  } catch (e) { toast(e.message, 'err'); }
+    await api('/api/auth/phone', { method: 'POST', body: JSON.stringify({ phone: document.getElementById('phoneInput').value }) });
+    showToast('Code requested — check Telegram.', 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 async function submitCode() {
   try {
-    await api('/api/auth/code', { method: 'POST', body: JSON.stringify({ code: document.getElementById('authCode').value }) });
-    toast('Telegram authorization successful!');
-    await refreshAll();
-  } catch (e) { toast(e.message, 'err'); }
+    await api('/api/auth/code', { method: 'POST', body: JSON.stringify({ code: document.getElementById('codeInput').value }) });
+    showToast('Code verified!', 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 async function submitPassword() {
   try {
-    await api('/api/auth/password', { method: 'POST', body: JSON.stringify({ password: document.getElementById('authPassword').value }) });
-    toast('Telegram 2FA sign-in successful!');
-    await refreshAll();
-  } catch (e) { toast(e.message, 'err'); }
+    await api('/api/auth/password', { method: 'POST', body: JSON.stringify({ password: document.getElementById('passInput').value }) });
+    showToast('2FA verified!', 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
-async function loadChats() {
-  const chats = await api('/api/chats');
-  state.chats = chats;
-  const sel = document.getElementById('chatSelect');
+function renderChatSelectors() {
+  const sel = document.getElementById('propChat');
   const prev = sel.value;
-  sel.innerHTML = chats.length
-    ? chats.map(c => `<option value="${c.chat_id}">${esc(c.title)} (${c.chat_type}${c.is_forum ? ', forum' : ''}) [${c.chat_id}]</option>`).join('')
-    : '<option value="">No chats cached — click Sync Dialogs</option>';
-  if (prev && chats.some(c => String(c.chat_id) === prev)) sel.value = prev;
-  if (sel.value) await loadTopics(false);
+  sel.innerHTML = state.chats.length
+    ? state.chats.map(c => `<option value="${c.chat_id}">${esc(c.title)} (${c.chat_id}${c.is_forum ? ' · forum' : ''})</option>`).join('')
+    : '<option value="">No cached chats — click Sync Dialogs</option>';
+  if (prev) sel.value = prev;
+  if (sel.value) loadTopicsFor('propChat', 'propTopic');
 }
 
 async function refreshChats() {
   try {
     await api('/api/chats/refresh', { method: 'POST' });
-    await loadChats();
-    toast('Synced Telegram dialogs.');
-  } catch (e) { toast(e.message, 'err'); }
+    showToast('Dialogs synced from Telegram.', 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
-async function loadTopics(forceRefresh) {
-  const chatId = document.getElementById('chatSelect').value;
-  const sel = document.getElementById('topicSelect');
-  sel.innerHTML = '<option value="">Entire chat (all threads)</option><option value="0">General (thread 0)</option>';
-  if (!chatId) return;
+async function loadTopicsFor(chatSelId, topicSelId) {
+  const cid = document.getElementById(chatSelId).value;
+  const tsel = document.getElementById(topicSelId);
+  tsel.innerHTML = '<option value="">Entire chat (all topics)</option>';
+  if (!cid) return;
   try {
-    const topics = await api(`/api/chats/${chatId}/topics?refresh=${forceRefresh ? 'true' : 'false'}`);
+    const topics = await api(`/api/chats/${cid}/topics?refresh=true`);
     for (const t of topics) {
-      if (t.thread_id === 0) continue;
-      sel.innerHTML += `<option value="${t.thread_id}">#${t.thread_id} — ${esc(t.title)}</option>`;
+      tsel.innerHTML += `<option value="${t.thread_id}">${esc(t.title)} (thread ${t.thread_id})</option>`;
     }
   } catch (_) {}
 }
 
-async function generateScript() {
-  const chatId = Number(document.getElementById('chatSelect').value);
-  const topicRaw = document.getElementById('topicSelect').value;
-  const threadId = topicRaw === '' ? null : Number(topicRaw);
-  const prompt = document.getElementById('promptInput').value.trim();
-  if (!chatId || !prompt) return toast('Select a chat and enter a prompt.', 'err');
-  const btn = document.getElementById('btnGenerate');
-  btn.disabled = true; btn.textContent = 'Generating…';
+// ── Proposals ──
+
+async function createProposal() {
+  const chatId = Number(document.getElementById('propChat').value);
+  const tidRaw = document.getElementById('propTopic').value;
+  const replyRaw = document.getElementById('propReplyId').value.trim();
+  const prompt = document.getElementById('propPrompt').value.trim();
+  if (!chatId || !prompt) return showToast('Select a chat and enter an instruction.', 'warn');
+  const btn = document.getElementById('btnPropose');
+  btn.disabled = true; btn.textContent = 'Thinking…';
   try {
-    const res = await api('/api/scripts/generate', {
+    const res = await api('/api/proposals', {
       method: 'POST',
-      body: JSON.stringify({ chat_id: chatId, thread_id: threadId, prompt })
+      body: JSON.stringify({
+        chat_id: chatId,
+        thread_id: tidRaw === '' ? null : Number(tidRaw),
+        reply_to_msg_id: replyRaw === '' ? null : Number(replyRaw),
+        prompt,
+      }),
     });
-    document.getElementById('promptInput').value = '';
-    toast(`Created draft script #${res.script.id} (${res.script.name})${res.repaired ? ' [auto-repaired]' : ''}. Run Dry Run before approving.`);
-    await loadScripts();
-    selectScript(res.script.id);
+    document.getElementById('propPrompt').value = '';
+    showToast(`Proposal #P${res.proposal.id} ready — confirm, steer, or deny.`, 'ok');
+    refreshAll();
   } catch (e) {
-    toast(e.message, 'err');
+    showToast(esc(e.message), 'err');
   } finally {
-    btn.disabled = false; btn.textContent = 'Generate Draft Script';
+    btn.disabled = false; btn.textContent = '📋 Create Proposal';
   }
 }
 
-async function loadScripts() {
-  const list = await api('/api/scripts');
-  state.scripts = list;
-  const el = document.getElementById('scriptsList');
-  if (!list.length) {
-    el.innerHTML = '<span class="muted">No scripts yet. Use Prompt Studio above or send <code>.new</code> in Saved Messages.</span>';
-    return;
-  }
-  el.innerHTML = list.map(item => {
-    const s = item.script;
-    const caps = item.capabilities || [];
-    const hasLlm = caps.includes('llm_call');
-    const hasDel = caps.includes('delete_message');
-    return `<div class="script-item ${state.selectedId === s.id ? 'selected' : ''}" onclick="selectScript(${s.id})">
-      <h3>
-        <span>#${s.id} ${esc(s.name)} <span class="muted">v${s.version}</span></span>
-        <span class="pill ${esc(s.status)}">${esc(s.status)}</span>
-      </h3>
-      <div class="muted">${esc(s.description)}</div>
-      <div style="margin-top:6px">
-        <span class="pill">${esc(s.trigger_kind)}${s.cron_expr ? ' · ' + esc(s.cron_expr) : ''}</span>
-        <span class="pill">scope ${s.chat_id}${s.thread_id !== null ? ':' + s.thread_id : ''}</span>
-        ${hasLlm ? '<span class="pill warn">🤖 llm_call</span>' : ''}
-        ${hasDel ? '<span class="pill danger">🗑 delete_message</span>' : ''}
+function renderProposals() {
+  const box = document.getElementById('proposalsList');
+  if (!state.proposals.length) { box.innerHTML = '<p class="muted">No proposals yet.</p>'; return; }
+  box.innerHTML = state.proposals.map(p => {
+    const stCls = p.status === 'implemented' ? 'ok' : p.status === 'denied' ? 'err' : 'warn';
+    const isPending = p.status === 'pending' || p.status === 'steering';
+    return `
+      <div class="card" style="background:var(--panel-2);margin-bottom:10px">
+        <div class="row" style="justify-content:space-between">
+          <div><b>Proposal #P${p.id}</b> <span class="muted">scope ${p.chat_id}${p.thread_id != null ? ':' + p.thread_id : ''}</span></div>
+          <span class="pill ${stCls}">${esc(p.status)}</span>
+        </div>
+        <div class="proposal-body">${p.proposal_markdown}</div>
+        ${isPending ? `
+          <div class="row" style="margin-top:8px">
+            <input id="steer-${p.id}" placeholder="Steer proposal (e.g. 'use SQLite DB instead of KV, post at 18:00 UTC')…" style="flex:1" />
+            <button onclick="steerProposal(${p.id})">✏️ Steer</button>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button class="primary" id="confirmBtn-${p.id}" onclick="confirmProposal(${p.id})">✅ Confirm, Build &amp; Self-Test</button>
+            <button class="danger" onclick="denyProposal(${p.id})">✕ Deny</button>
+          </div>
+        ` : (p.script_id ? `<button onclick="openScript(${p.script_id})">Open Script #${p.script_id} →</button>` : '')}
       </div>
-    </div>`;
+    `;
+  }).join('');
+}
+
+async function steerProposal(id) {
+  const feedback = document.getElementById('steer-' + id)?.value.trim();
+  if (!feedback) return showToast('Enter steering feedback first.', 'warn');
+  try {
+    await api(`/api/proposals/${id}/steer`, { method: 'POST', body: JSON.stringify({ feedback }) });
+    showToast(`Proposal #P${id} updated.`, 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function confirmProposal(id) {
+  const btn = document.getElementById('confirmBtn-' + id);
+  if (btn) { btn.disabled = true; btn.textContent = 'Building & Self-Testing…'; }
+  try {
+    const res = await api(`/api/proposals/${id}/confirm`, { method: 'POST' });
+    renderHarnessReport(res);
+    showToast(`Script #${res.script.id} (${esc(res.script.name)}) built as draft!`, res.harness?.passed ? 'ok' : 'warn');
+    await refreshAll();
+  } catch (e) {
+    showToast(esc(e.message), 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '✅ Confirm, Build & Self-Test'; }
+  }
+}
+
+async function denyProposal(id) {
+  try {
+    await api(`/api/proposals/${id}/deny`, { method: 'POST' });
+    showToast(`Proposal #P${id} denied.`, 'warn');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+function renderHarnessReport(res) {
+  const box = document.getElementById('harnessResultBox');
+  const h = res.harness;
+  if (!h) return;
+  box.style.display = 'block';
+  box.innerHTML = `
+    <div class="banner ${h.passed ? 'ok' : 'warn'}">
+      <b>Self-Test Harness (${h.attempts} attempt${h.attempts > 1 ? 's' : ''}${h.repaired ? ' · self-repaired' : ''}):</b>
+      ${h.passed ? 'All checks passed!' : 'Some checks failed — review draft before approving.'}
+      <button style="float:right" onclick="openScript(${res.script.id})">Inspect Draft #${res.script.id} →</button>
+    </div>
+    <div style="margin-bottom:12px">
+      ${(h.checks || []).map(c => `
+        <div class="check-row">
+          <span>${c.ok ? '✅' : '❌'} <b>${esc(c.name)}</b> — ${esc(c.summary)}</span>
+          <span class="muted">${c.duration_ms}ms</span>
+        </div>
+        ${c.error ? `<pre style="color:#fca5a5">${esc(c.error)}</pre>` : ''}
+      `).join('')}
+    </div>
+  `;
+}
+
+// ── Scripts & Versions ──
+
+function openScript(id) {
+  switchTab('scripts');
+  selectScript(id);
+}
+
+function renderScriptsList() {
+  const box = document.getElementById('scriptsList');
+  if (!state.scripts.length) { box.innerHTML = '<p class="muted">No scripts yet.</p>'; return; }
+  box.innerHTML = state.scripts.map(item => {
+    const s = item.script;
+    const stCls = s.status === 'active' ? 'ok' : s.status === 'errored' ? 'err' : 'warn';
+    return `
+      <div class="list-item ${state.selectedScriptId === s.id ? 'selected' : ''}" onclick="selectScript(${s.id})">
+        <div class="row" style="justify-content:space-between">
+          <b>#${s.id} ${esc(s.name)} <span class="muted">v${s.version}</span></b>
+          <span class="pill ${stCls}">${esc(s.status)}</span>
+        </div>
+        <div class="muted" style="margin-top:3px">${esc(s.trigger_kind)} · scope ${s.chat_id}${s.thread_id != null ? ':' + s.thread_id : ''}</div>
+        <div class="muted">${esc(s.description)}</div>
+      </div>
+    `;
   }).join('');
 }
 
 async function selectScript(id) {
-  state.selectedId = id;
-  loadScripts();
-  const detail = await api(`/api/scripts/${id}`);
-  const runs = await api(`/api/scripts/${id}/runs?limit=10`);
-  const kv = await api(`/api/scripts/${id}/kv`);
-  renderDetail(detail, runs, kv);
-}
+  state.selectedScriptId = id;
+  renderScriptsList();
+  try {
+    const [detail, runs] = await Promise.all([
+      api(`/api/scripts/${id}`),
+      api(`/api/scripts/${id}/runs?limit=10`),
+    ]);
+    const s = detail.script;
+    const caps = detail.capabilities || [];
+    const allCaps = ['read_history', 'send_message', 'react', 'kv_storage', 'db_storage', 'llm_call'];
+    const revs = detail.revisions || [];
 
-function renderDetail(detail, runs, kv) {
-  const s = detail.script;
-  const caps = detail.capabilities || [];
-  const warnings = detail.warnings || [];
-  const el = document.getElementById('scriptDetail');
-  const warnHtml = warnings.map(w => `<div class="alert">${esc(w)}</div>`).join('');
-  const capsHtml = caps.map(c => {
-    const cls = c === 'delete_message' ? 'danger' : c === 'llm_call' ? 'warn' : '';
-    return `<span class="pill ${cls}">${esc(c)}</span>`;
-  }).join('') || '<span class="muted">none</span>';
-
-  const runsHtml = runs.length ? runs.map(r => {
-    let actions = [];
-    try { actions = JSON.parse(r.actions_json || '[]'); } catch (_) {}
-    const llmTag = r.llm_calls > 0 ? `<span class="pill warn">🤖 ${r.llm_calls} LLM (${r.llm_tokens} tok)</span>` : '';
-    return `<div style="border-top:1px solid var(--border);padding:8px 0">
+    document.getElementById('scriptDetail').innerHTML = `
       <div class="row" style="justify-content:space-between">
-        <div><b>Run #${r.id}</b> · ${esc(r.trigger_source)} ${r.dry_run ? '<span class="pill draft">DRY-RUN</span>' : ''} ${llmTag}</div>
-        <span class="pill ${r.status === 'ok' ? 'active' : 'errored'}">${esc(r.status)} · ${r.duration_ms}ms</span>
+        <h2>#${s.id} ${esc(s.name)} <span class="pill info">v${s.version}</span> <span class="pill">${esc(s.status)}</span></h2>
+        <div class="row">
+          <button onclick="runScript(${s.id}, true)">🧪 Dry Run</button>
+          ${s.status !== 'active' ? `<button class="ok" onclick="approveScript(${s.id})">✅ Approve</button>` : `<button onclick="pauseScript(${s.id})">⏸️ Pause</button>`}
+          ${s.status === 'active' ? `<button class="primary" onclick="runScript(${s.id}, false)">▶ Run Live</button>` : ''}
+          <button class="danger" onclick="deleteScript(${s.id})">🗑️</button>
+        </div>
       </div>
-      <div class="muted">${esc(r.created_at)}</div>
-      ${r.error_message ? `<pre style="border-color:var(--err);color:#ff7b72">${esc(r.error_message)}</pre>` : ''}
-      ${actions.length ? `<pre>${esc(JSON.stringify(actions, null, 2))}</pre>` : ''}
-      ${r.logs_text ? `<pre>${esc(r.logs_text)}</pre>` : ''}
-    </div>`;
-  }).join('') : '<span class="muted">No runs yet.</span>';
+      <p class="muted">${esc(s.description)} · Scope <code>${s.chat_id}${s.thread_id != null ? ':' + s.thread_id : ''}</code> · Trigger <code>${esc(s.trigger_kind)}</code>${s.cron_expr ? ' · Cron <code>' + esc(s.cron_expr) + '</code>' : ''}</p>
+      ${(detail.warnings || []).map(w => `<div class="banner warn">⚠️ ${esc(w)}</div>`).join('')}
 
-  const kvHtml = kv.length ? `<table><thead><tr><th>Key</th><th>Value</th><th></th></tr></thead><tbody>` +
-    kv.map(k => `<tr><td><code>${esc(k.key)}</code></td><td><code>${esc(k.value_json)}</code></td><td><button class="danger" onclick="delKv(${s.id}, ${JSON.stringify(k.key)})">×</button></td></tr>`).join('') +
-    `</tbody></table>` : '<span class="muted">No KV keys stored.</span>';
+      <div id="runOutputBox"></div>
 
-  el.innerHTML = `
-    <div class="row" style="justify-content:space-between;margin-bottom:8px">
-      <div><b>#${s.id} ${esc(s.name)}</b> (v${s.version}) <span class="pill ${esc(s.status)}">${esc(s.status)}</span></div>
-      <div class="muted">Scope: <code>${s.chat_id}${s.thread_id !== null ? ':' + s.thread_id : ''}</code></div>
-    </div>
-    <p class="muted" style="margin-top:0">${esc(s.description)}</p>
-    <div style="margin-bottom:10px">${capsHtml}</div>
-    ${warnHtml}
-    <div class="row" style="margin-bottom:12px">
-      <button onclick="runScript(${s.id}, true)">Dry Run (Safe)</button>
-      ${s.status !== 'active' ? `<button class="ok" onclick="approveScript(${s.id})">Approve &amp; Enable</button>` : `<button onclick="pauseScript(${s.id})">Pause</button>`}
-      <button class="primary" ${s.status !== 'active' ? 'disabled' : ''} onclick="runScript(${s.id}, false)">Run Live</button>
-      <button class="danger" onclick="deleteScript(${s.id})">Delete</button>
-    </div>
-    <label>JavaScript Source (editing saves a new draft requiring re-approval)</label>
-    <textarea id="editCode" class="code">${esc(s.code)}</textarea>
-    <div class="row" style="margin-bottom:14px">
-      <button onclick="saveManualCode(${s.id})">Save Manual Edit (Draft)</button>
-    </div>
-    <label>Revise with LLM</label>
-    <div class="row" style="margin-bottom:14px">
-      <input id="reviseInput" placeholder="e.g. Ignore bots and show top 5 only" style="flex:1;margin:0" />
-      <button onclick="reviseScript(${s.id})">Revise</button>
-    </div>
-    <h3 style="margin:12px 0 6px;font-size:0.95rem">Recent Runs</h3>
-    ${runsHtml}
-    <h3 style="margin:14px 0 6px;font-size:0.95rem">Script KV Store</h3>
-    ${kvHtml}
-  `;
+      <label>Revise via LLM (runs self-test harness &amp; creates v${s.version + 1})</label>
+      <div class="row">
+        <input id="reviseInput" placeholder="e.g. Also include reactions in score calculation" style="flex:1" />
+        <button onclick="reviseScript(${s.id})">✨ Revise</button>
+      </div>
+
+      <label>Capabilities (delete_message permanently forbidden; react is 🤖 only)</label>
+      <div class="caps-grid">
+        ${allCaps.map(c => `<label class="cap-chip"><input type="checkbox" class="cap-box" value="${c}" ${caps.includes(c) ? 'checked' : ''} /> ${c}</label>`).join('')}
+      </div>
+
+      <label>JavaScript Code</label>
+      <textarea id="codeEditor" class="code">${esc(s.code)}</textarea>
+      <div class="row" style="margin-top:8px">
+        <button onclick="saveManual(${s.id})">💾 Save as v${s.version + 1} (draft)</button>
+      </div>
+
+      <details style="margin-top:14px">
+        <summary>📚 Version History (${revs.length} versions)</summary>
+        ${revs.map(r => `
+          <div class="check-row">
+            <div>
+              <b>v${r.version}</b> <span class="pill">${esc(r.change_source)}</span>
+              <span>${esc(r.change_summary || 'Snapshot')}</span>
+              <span class="muted">· ${esc(r.created_at)}</span>
+            </div>
+            ${r.version !== s.version ? `<button onclick="rollbackScript(${s.id}, ${r.version})">⏪ Rollback</button>` : '<span class="pill ok">current</span>'}
+          </div>
+          <details style="margin:4px 0 8px">
+            <summary>View v${r.version} code</summary>
+            <pre>${esc(r.code)}</pre>
+          </details>
+        `).join('')}
+      </details>
+
+      <details style="margin-top:10px" open>
+        <summary>📊 Recent Runs (${runs.length})</summary>
+        ${runs.length ? runs.map(r => `
+          <div class="check-row">
+            <span>${r.status === 'ok' ? '✅' : '❌'} Run #${r.id} (${esc(r.trigger_source)}${r.dry_run ? ' · DRY' : ''}) · ${r.duration_ms}ms${r.llm_calls ? ` · 🤖 ${r.llm_calls} LLM (${r.llm_tokens} tok)` : ''}</span>
+            <span class="muted">${esc(r.created_at)}</span>
+          </div>
+          ${r.error_message ? `<pre style="color:#fca5a5">${esc(r.error_message)}</pre>` : ''}
+          ${r.logs_text ? `<pre>${esc(r.logs_text)}</pre>` : ''}
+        `).join('') : '<p class="muted">No runs yet.</p>'}
+      </details>
+    `;
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
-async function runScript(id, dryRun) {
+async function runScript(id, dry) {
   try {
-    const res = await api(`/api/scripts/${id}/run?dry_run=${dryRun ? 'true' : 'false'}`, { method: 'POST' });
-    const llmMsg = res.llm_calls > 0 ? ` | 🤖 ${res.llm_calls} LLM call(s), ${res.llm_tokens} tokens` : '';
-    toast(`${dryRun ? '[DRY-RUN]' : '[LIVE]'} ${res.ok ? 'Succeeded' : 'Failed'} in ${res.duration_ms}ms${llmMsg}`, res.ok ? 'ok' : 'err');
-    await selectScript(id);
-    await loadHealth();
-  } catch (e) { toast(e.message, 'err'); }
+    const res = await api(`/api/scripts/${id}/run?dry_run=${dry}`, { method: 'POST' });
+    document.getElementById('runOutputBox').innerHTML = `
+      <div class="banner ${res.ok ? 'ok' : 'err'}">
+        <b>${dry ? '[DRY-RUN]' : '[LIVE]'} ${res.ok ? 'Succeeded' : 'Failed'} (${res.duration_ms}ms)</b>
+        ${res.error ? `<pre>${esc(res.error)}</pre>` : ''}
+        ${res.logs ? `<pre>${esc(res.logs)}</pre>` : ''}
+        ${res.actions?.length ? `<pre>${esc(JSON.stringify(res.actions, null, 2))}</pre>` : ''}
+      </div>`;
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
-
 async function approveScript(id) {
-  try {
-    await api(`/api/scripts/${id}/approve`, { method: 'POST' });
-    toast(`Script #${id} approved and active.`);
-    await refreshAll();
-    await selectScript(id);
-  } catch (e) { toast(e.message, 'err'); }
+  try { await api(`/api/scripts/${id}/approve`, { method: 'POST' }); showToast(`Script #${id} approved!`, 'ok'); refreshAll(); }
+  catch (e) { showToast(esc(e.message), 'err'); }
 }
-
 async function pauseScript(id) {
-  try {
-    await api(`/api/scripts/${id}/pause`, { method: 'POST' });
-    toast(`Script #${id} paused.`);
-    await refreshAll();
-    await selectScript(id);
-  } catch (e) { toast(e.message, 'err'); }
+  try { await api(`/api/scripts/${id}/pause`, { method: 'POST' }); showToast(`Script #${id} paused.`, 'warn'); refreshAll(); }
+  catch (e) { showToast(esc(e.message), 'err'); }
 }
-
 async function deleteScript(id) {
-  if (!confirm(`Delete script #${id} and all its KV/history?`)) return;
+  if (!confirm(`Delete script #${id} and its isolated sandbox DB?`)) return;
   try {
     await api(`/api/scripts/${id}`, { method: 'DELETE' });
-    state.selectedId = null;
-    document.getElementById('scriptDetail').innerHTML = '<span class="muted">Script deleted.</span>';
-    toast(`Deleted script #${id}.`);
-    await refreshAll();
-  } catch (e) { toast(e.message, 'err'); }
+    state.selectedScriptId = null;
+    document.getElementById('scriptDetail').innerHTML = '<p class="muted">Deleted.</p>';
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
-
-async function saveManualCode(id) {
-  const item = state.scripts.find(x => x.script.id === id);
-  if (!item) return;
-  const s = item.script;
-  try {
-    await api(`/api/scripts/${id}`, {
-      method: 'PUT',
-      body: JSON.stringify({
-        name: s.name,
-        description: s.description,
-        code: document.getElementById('editCode').value,
-        trigger_kind: s.trigger_kind,
-        cron_expr: s.cron_expr,
-        match_regex: s.match_regex,
-        capabilities: item.capabilities,
-        max_writes_per_run: s.max_writes_per_run
-      })
-    });
-    toast(`Saved manual edit as new draft for #${id}. Re-approve to activate.`);
-    await refreshAll();
-    await selectScript(id);
-  } catch (e) { toast(e.message, 'err'); }
-}
-
 async function reviseScript(id) {
   const instruction = document.getElementById('reviseInput').value.trim();
   if (!instruction) return;
   try {
-    await api(`/api/scripts/${id}/revise`, { method: 'POST', body: JSON.stringify({ instruction }) });
-    toast(`Revised script #${id} (now draft). Dry Run and re-approve.`);
-    await refreshAll();
-    await selectScript(id);
-  } catch (e) { toast(e.message, 'err'); }
+    const res = await api(`/api/scripts/${id}/revise`, { method: 'POST', body: JSON.stringify({ instruction }) });
+    showToast(`Revised to v${res.script.version} (draft).`, 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+async function saveManual(id) {
+  const item = state.scripts.find(x => x.script.id === id);
+  if (!item) return;
+  const s = item.script;
+  const caps = Array.from(document.querySelectorAll('.cap-box:checked')).map(x => x.value);
+  try {
+    await api(`/api/scripts/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: s.name, description: s.description,
+        code: document.getElementById('codeEditor').value,
+        trigger_kind: s.trigger_kind, cron_expr: s.cron_expr,
+        match_regex: s.match_regex, capabilities: caps,
+        max_writes_per_run: s.max_writes_per_run,
+      }),
+    });
+    showToast('Saved new draft version.', 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+async function rollbackScript(id, ver) {
+  try {
+    const s = await api(`/api/scripts/${id}/rollback`, { method: 'POST', body: JSON.stringify({ version: ver }) });
+    showToast(`Rolled back to v${ver} -> saved as v${s.version} (draft).`, 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
-async function delKv(id, key) {
+// ── Fix Inbox ──
+
+function renderFixes() {
+  const box = document.getElementById('fixesList');
+  if (!state.fixes.length) { box.innerHTML = '<p class="muted">No runtime error fix proposals.</p>'; return; }
+  box.innerHTML = state.fixes.map(f => {
+    const cls = f.status === 'accepted' ? 'ok' : f.status === 'dismissed' ? '' : 'err';
+    return `
+      <div class="card" style="background:var(--panel-2)">
+        <div class="row" style="justify-content:space-between">
+          <div><b>Fix #F${f.id}</b> · Script <b>#${f.script_id}</b> (v${f.from_version} → v${f.from_version + 1})</div>
+          <span class="pill ${cls}">${esc(f.status)}</span>
+        </div>
+        <div style="margin-top:6px"><b>Error:</b> <code>${esc(f.error_summary)}</code></div>
+        <div style="margin-top:4px"><b>Diagnosis:</b> ${esc(f.diagnosis_text)}</div>
+        <div style="margin-top:4px"><b>Proposed fix:</b> ${esc(f.fix_summary)}</div>
+        <details>
+          <summary>Inspect proposed code &amp; capabilities</summary>
+          <div class="muted" style="margin-top:4px">Caps: <code>${esc(f.proposed_capabilities_json)}</code></div>
+          <pre>${esc(f.proposed_code)}</pre>
+        </details>
+        ${f.status === 'pending' ? `
+          <div class="row" style="margin-top:10px">
+            <input id="steerfix-${f.id}" placeholder="Optional hint to steer this fix…" style="flex:1" />
+            <button onclick="steerFix(${f.id})">✏️ Steer Fix</button>
+          </div>
+          <div class="row" style="margin-top:8px">
+            <button class="ok" id="acceptFixBtn-${f.id}" onclick="acceptFix(${f.id})">✅ Accept, Test &amp; Save v${f.from_version + 1}</button>
+            <button class="danger" onclick="dismissFix(${f.id})">✕ Dismiss</button>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }).join('');
+}
+
+async function acceptFix(id) {
+  const btn = document.getElementById('acceptFixBtn-' + id);
+  if (btn) { btn.disabled = true; btn.textContent = 'Testing & Applying…'; }
   try {
-    await api(`/api/scripts/${id}/kv/${encodeURIComponent(key)}`, { method: 'DELETE' });
-    await selectScript(id);
-  } catch (e) { toast(e.message, 'err'); }
+    const res = await api(`/api/fixes/${id}/accept`, { method: 'POST' });
+    showToast(`Fix #F${id} tested & applied as v${res.script.version}!`, 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = '✅ Accept, Test & Save'; } }
+}
+async function steerFix(id) {
+  const feedback = document.getElementById('steerfix-' + id)?.value.trim();
+  if (!feedback) return;
+  try {
+    await api(`/api/fixes/${id}/steer`, { method: 'POST', body: JSON.stringify({ feedback }) });
+    showToast(`Fix #F${id} refined.`, 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+async function dismissFix(id) {
+  try {
+    await api(`/api/fixes/${id}/dismiss`, { method: 'POST' });
+    showToast(`Fix #F${id} dismissed.`, 'warn');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+// ── Sandbox DB Explorer & Errors ──
+
+function renderDbSelector() {
+  const sel = document.getElementById('dbScriptSelect');
+  const prev = sel.value;
+  sel.innerHTML = state.scripts.length
+    ? state.scripts.map(x => `<option value="${x.script.id}">#${x.script.id} ${esc(x.script.name)}</option>`).join('')
+    : '<option value="">No scripts</option>';
+  if (prev) sel.value = prev;
+}
+
+async function loadSandboxDb() {
+  const id = document.getElementById('dbScriptSelect').value;
+  if (!id) {
+    document.getElementById('dbStatsBox').innerHTML = '<p class="muted">No script selected.</p>';
+    return;
+  }
+  try {
+    const st = await api(`/api/scripts/${id}/db`);
+    const kb = (st.size_bytes / 1024).toFixed(1);
+    const maxMb = (st.max_bytes / (1024 * 1024)).toFixed(0);
+    document.getElementById('dbStatsBox').innerHTML =
+      `<span class="pill info">Size: ${kb} KB / ${maxMb} MB</span> <span class="pill">${st.tables.length} table(s)</span>`;
+    document.getElementById('dbTablesList').innerHTML = st.tables.length
+      ? st.tables.map(t => `
+          <div class="list-item" onclick="previewTable('${esc(t.name)}')">
+            <b>${esc(t.name)}</b> <span class="muted">(${t.row_count} rows)</span>
+            <div class="muted" style="font-family:var(--mono);font-size:11px">${esc(t.sql)}</div>
+          </div>
+        `).join('')
+      : '<p class="muted">No SQLite tables created yet for this script.</p>';
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+function previewTable(name) {
+  document.getElementById('dbSqlInput').value = `SELECT * FROM "${name}" LIMIT 50;`;
+  runSandboxQuery();
+}
+
+async function runSandboxQuery() {
+  const id = document.getElementById('dbScriptSelect').value;
+  const sql = document.getElementById('dbSqlInput').value.trim();
+  if (!id || !sql) return;
+  try {
+    const res = await api(`/api/scripts/${id}/db/query`, { method: 'POST', body: JSON.stringify({ sql }) });
+    const rows = res.rows || [];
+    if (!rows.length) {
+      document.getElementById('dbQueryOut').innerHTML = '<p class="muted">0 rows returned.</p>';
+      return;
+    }
+    const cols = Object.keys(rows[0]);
+    document.getElementById('dbQueryOut').innerHTML = `
+      <table>
+        <thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+        <tbody>${rows.map(r => `<tr>${cols.map(c => `<td>${esc(typeof r[c] === 'object' ? JSON.stringify(r[c]) : r[c])}</td>`).join('')}</tr>`).join('')}</tbody>
+      </table>`;
+  } catch (e) {
+    document.getElementById('dbQueryOut').innerHTML = `<div class="banner err">${esc(e.message)}</div>`;
+  }
+}
+
+async function resetSandboxDb() {
+  const id = document.getElementById('dbScriptSelect').value;
+  if (!id || !confirm(`Reset and delete all SQLite data for script #${id}?`)) return;
+  try {
+    await api(`/api/scripts/${id}/db/reset`, { method: 'POST' });
+    showToast(`Sandbox DB for script #${id} reset.`, 'warn');
+    loadSandboxDb();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
 async function loadErrors() {
-  const rows = await api('/api/admin/errors?limit=100');
-  const el = document.getElementById('errorsTable');
-  if (!rows.length) {
-    el.innerHTML = '<span class="muted">No errors logged.</span>';
-    return;
-  }
-  el.innerHTML = `<table><thead><tr><th>Time</th><th>Source</th><th>Script</th><th>Message</th></tr></thead><tbody>` +
-    rows.map(r => `<tr>
-      <td><code>${esc(r.created_at)}</code></td>
-      <td><code>${esc(r.source)}</code></td>
-      <td>${r.script_id ? '#' + r.script_id : '—'}</td>
-      <td><code>${esc(r.message)}</code></td>
-    </tr>`).join('') + `</tbody></table>`;
+  try {
+    const rows = await api('/api/admin/errors?limit=30');
+    document.getElementById('errorLogsBox').innerHTML = rows.length
+      ? rows.map(e => `<div class="check-row"><span><b>#${e.id}</b> [<code>${esc(e.source)}</code>] ${esc(e.message)}</span><span class="muted">${esc(e.created_at)}</span></div>`).join('')
+      : '<p class="muted">No system error logs.</p>';
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
 async function clearErrors() {
-  await api('/api/admin/errors/clear', { method: 'POST' });
-  toast('Cleared error logs.');
-  await loadErrors();
+  try { await api('/api/admin/errors/clear', { method: 'POST' }); loadErrors(); }
+  catch (e) { showToast(esc(e.message), 'err'); }
 }
 
-async function refreshAll() {
-  await loadHealth();
-  await loadChats();
-  await loadScripts();
-}
-
-if (location.pathname === '/admin/errors') switchTab('errors');
 refreshAll();
 </script>
 </body>

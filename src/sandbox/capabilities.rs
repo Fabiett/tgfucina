@@ -9,8 +9,8 @@ pub enum Capability {
     ReadHistory,
     SendMessage,
     React,
-    DeleteMessage,
     KvStorage,
+    DbStorage,
     LlmCall,
 }
 
@@ -20,8 +20,8 @@ impl Capability {
             "read_history" => Some(Self::ReadHistory),
             "send_message" => Some(Self::SendMessage),
             "react" => Some(Self::React),
-            "delete_message" => Some(Self::DeleteMessage),
             "kv_storage" => Some(Self::KvStorage),
+            "db_storage" => Some(Self::DbStorage),
             "llm_call" => Some(Self::LlmCall),
             _ => None,
         }
@@ -32,24 +32,21 @@ impl Capability {
             Self::ReadHistory => "read_history",
             Self::SendMessage => "send_message",
             Self::React => "react",
-            Self::DeleteMessage => "delete_message",
             Self::KvStorage => "kv_storage",
+            Self::DbStorage => "db_storage",
             Self::LlmCall => "llm_call",
         }
     }
 
     pub fn is_high_privilege(&self) -> bool {
-        matches!(self, Self::DeleteMessage | Self::LlmCall)
+        matches!(self, Self::LlmCall)
     }
 
     pub fn warning_note(&self) -> Option<&'static str> {
         match self {
-            Self::DeleteMessage => {
-                Some("HIGH PRIVILEGE: Script can permanently delete messages in the target chat/topic.")
-            }
-            Self::LlmCall => {
-                Some("EXPLICIT AI COST: Script can invoke llm.complete() using the server LLM key (daily budget-capped and logged on every call).")
-            }
+            Self::LlmCall => Some(
+                "EXPLICIT AI COST: Script can invoke llm.complete() using the server LLM key (daily budget-capped and logged on every call).",
+            ),
             _ => None,
         }
     }
@@ -62,11 +59,19 @@ impl fmt::Display for Capability {
 }
 
 /// Validates and deduplicates raw capability strings into canonical sorted names.
+/// Permanently rejects `delete_message` (non-impersonation / safety invariant).
 pub fn parse_capabilities(raw: &[String]) -> Result<BTreeSet<Capability>> {
     let mut set = BTreeSet::new();
     for item in raw {
+        if item.trim().eq_ignore_ascii_case("delete_message") {
+            bail!(
+                "Capability 'delete_message' is permanently forbidden: tgfucina cannot delete messages on your behalf."
+            );
+        }
         let Some(cap) = Capability::parse(item) else {
-            bail!("Unknown capability '{item}'. Allowed: read_history, send_message, react, delete_message, kv_storage, llm_call");
+            bail!(
+                "Unknown capability '{item}'. Allowed: read_history, send_message, react, kv_storage, db_storage, llm_call"
+            );
         };
         set.insert(cap);
     }
@@ -84,15 +89,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_flags_high_privilege_capabilities() {
+    fn parses_valid_capabilities_and_forbids_delete_message() {
         let caps = parse_capabilities(&[
             "read_history".into(),
+            "db_storage".into(),
             "llm_call".into(),
-            "delete_message".into(),
+            "react".into(),
         ])
         .unwrap();
+        assert!(caps.contains(&Capability::DbStorage));
         assert!(caps.contains(&Capability::LlmCall));
-        assert_eq!(capability_warnings(&caps).len(), 2);
+        assert_eq!(capability_warnings(&caps).len(), 1);
+        assert!(parse_capabilities(&["delete_message".into()]).is_err());
         assert!(parse_capabilities(&["shell_exec".into()]).is_err());
     }
 }

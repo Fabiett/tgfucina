@@ -78,7 +78,73 @@ pub struct ScriptRevisionRow {
     pub prompt: String,
     pub code: String,
     pub capabilities_json: String,
+    pub change_summary: String,
+    pub change_source: String,
+    pub test_report_json: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ProposalRow {
+    pub id: i64,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub reply_to_msg_id: Option<i64>,
+    pub reply_context_json: Option<String>,
+    pub bot_msg_id: Option<i64>,
+    pub status: String,
+    pub prompt_history_json: String,
+    pub proposal_markdown: String,
+    pub proposed_spec_json: Option<String>,
+    pub script_id: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewProposal {
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub reply_to_msg_id: Option<i64>,
+    pub reply_context_json: Option<String>,
+    pub prompt_history_json: String,
+    pub proposal_markdown: String,
+    pub proposed_spec_json: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct FixProposalRow {
+    pub id: i64,
+    pub script_id: i64,
+    pub run_id: Option<i64>,
+    pub from_version: i64,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub bot_msg_id: Option<i64>,
+    pub status: String,
+    pub error_summary: String,
+    pub diagnosis_text: String,
+    pub fix_summary: String,
+    pub proposed_code: String,
+    pub proposed_capabilities_json: String,
+    pub steering_history_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewFixProposal {
+    pub script_id: i64,
+    pub run_id: Option<i64>,
+    pub from_version: i64,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub error_summary: String,
+    pub diagnosis_text: String,
+    pub fix_summary: String,
+    pub proposed_code: String,
+    pub proposed_capabilities: Vec<String>,
+    pub steering_history_json: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
@@ -361,14 +427,20 @@ impl Db {
 
         sqlx::query(
             r#"
-            INSERT INTO script_revisions (script_id, version, prompt, code, capabilities_json, created_at)
-            VALUES (?1, 1, ?2, ?3, ?4, ?5)
+            INSERT INTO script_revisions (
+                script_id, version, prompt, code, capabilities_json,
+                change_summary, change_source, test_report_json, created_at
+            )
+            VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
             "#,
         )
         .bind(id)
         .bind(&new.prompt)
         .bind(&new.code)
         .bind(&caps_json)
+        .bind("Initial implementation")
+        .bind("initial")
+        .bind(None::<String>)
         .bind(&now)
         .execute(&self.pool)
         .await?;
@@ -439,6 +511,22 @@ impl Db {
     /// Updates a script's code/metadata, increments version, stores a revision,
     /// and ALWAYS returns status to `draft` so explicit approval is required before execution.
     pub async fn revise_script(&self, id: i64, upd: &ScriptUpdate) -> Result<ScriptRow> {
+        self.revise_script_with_meta(id, upd, "Revised script", "revise", None, false)
+            .await
+    }
+
+    /// Updates a script with full revision metadata (`change_summary`, `change_source`, `test_report_json`).
+    /// When `preserve_active` is true (e.g. user explicitly accepted a tested error fix), an `active`
+    /// script stays `active` (or an `errored` script resumes `active`) and resets `consecutive_errors`.
+    pub async fn revise_script_with_meta(
+        &self,
+        id: i64,
+        upd: &ScriptUpdate,
+        change_summary: &str,
+        change_source: &str,
+        test_report_json: Option<&str>,
+        preserve_active: bool,
+    ) -> Result<ScriptRow> {
         let existing = self
             .get_script(id)
             .await?
@@ -446,6 +534,13 @@ impl Db {
         let new_version = existing.version + 1;
         let now = Utc::now().to_rfc3339();
         let caps_json = serde_json::to_string(&upd.capabilities)?;
+        let next_status = if preserve_active
+            && matches!(existing.status.as_str(), "active" | "errored")
+        {
+            "active"
+        } else {
+            "draft"
+        };
 
         sqlx::query(
             r#"
@@ -455,16 +550,16 @@ impl Db {
                 prompt = ?3,
                 code = ?4,
                 version = ?5,
-                status = 'draft',
-                trigger_kind = ?6,
-                cron_expr = ?7,
-                match_regex = ?8,
-                capabilities_json = ?9,
-                max_writes_per_run = ?10,
+                status = ?6,
+                trigger_kind = ?7,
+                cron_expr = ?8,
+                match_regex = ?9,
+                capabilities_json = ?10,
+                max_writes_per_run = ?11,
                 consecutive_errors = 0,
-                next_run_at = NULL,
-                updated_at = ?11
-            WHERE id = ?12
+                next_run_at = CASE WHEN ?6 = 'active' THEN next_run_at ELSE NULL END,
+                updated_at = ?12
+            WHERE id = ?13
             "#,
         )
         .bind(&upd.name)
@@ -472,6 +567,7 @@ impl Db {
         .bind(&upd.prompt)
         .bind(&upd.code)
         .bind(new_version)
+        .bind(next_status)
         .bind(&upd.trigger_kind)
         .bind(&upd.cron_expr)
         .bind(&upd.match_regex)
@@ -484,8 +580,11 @@ impl Db {
 
         sqlx::query(
             r#"
-            INSERT INTO script_revisions (script_id, version, prompt, code, capabilities_json, created_at)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            INSERT INTO script_revisions (
+                script_id, version, prompt, code, capabilities_json,
+                change_summary, change_source, test_report_json, created_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
             "#,
         )
         .bind(id)
@@ -493,6 +592,9 @@ impl Db {
         .bind(&upd.prompt)
         .bind(&upd.code)
         .bind(&caps_json)
+        .bind(change_summary)
+        .bind(change_source)
+        .bind(test_report_json)
         .bind(&now)
         .execute(&self.pool)
         .await?;
@@ -500,6 +602,31 @@ impl Db {
         self.get_script(id)
             .await?
             .context("Updated script missing")
+    }
+
+    pub async fn update_latest_revision_report(
+        &self,
+        script_id: i64,
+        version: i64,
+        change_summary: &str,
+        change_source: &str,
+        test_report_json: Option<&str>,
+    ) -> Result<()> {
+        sqlx::query(
+            r#"
+            UPDATE script_revisions
+            SET change_summary = ?1, change_source = ?2, test_report_json = ?3
+            WHERE script_id = ?4 AND version = ?5
+            "#,
+        )
+        .bind(change_summary)
+        .bind(change_source)
+        .bind(test_report_json)
+        .bind(script_id)
+        .bind(version)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     pub async fn list_script_revisions(&self, script_id: i64) -> Result<Vec<ScriptRevisionRow>> {
@@ -510,6 +637,59 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn get_script_revision(
+        &self,
+        script_id: i64,
+        version: i64,
+    ) -> Result<Option<ScriptRevisionRow>> {
+        let row = sqlx::query_as::<_, ScriptRevisionRow>(
+            "SELECT * FROM script_revisions WHERE script_id = ?1 AND version = ?2",
+        )
+        .bind(script_id)
+        .bind(version)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Rolls a script back to an earlier saved revision by creating a new version snapshot.
+    pub async fn rollback_script_to_version(
+        &self,
+        script_id: i64,
+        target_version: i64,
+    ) -> Result<ScriptRow> {
+        let existing = self
+            .get_script(script_id)
+            .await?
+            .with_context(|| format!("Script #{script_id} not found"))?;
+        let rev = self
+            .get_script_revision(script_id, target_version)
+            .await?
+            .with_context(|| {
+                format!("Revision v{target_version} for script #{script_id} not found")
+            })?;
+        let caps: Vec<String> = serde_json::from_str(&rev.capabilities_json).unwrap_or_default();
+        self.revise_script_with_meta(
+            script_id,
+            &ScriptUpdate {
+                name: existing.name,
+                description: existing.description,
+                prompt: rev.prompt,
+                code: rev.code,
+                trigger_kind: existing.trigger_kind,
+                cron_expr: existing.cron_expr,
+                match_regex: existing.match_regex,
+                capabilities: caps,
+                max_writes_per_run: existing.max_writes_per_run,
+            },
+            &format!("Rolled back to v{target_version}"),
+            "rollback",
+            None,
+            false,
+        )
+        .await
     }
 
     pub async fn approve_script(&self, id: i64, next_run_at: Option<&str>) -> Result<ScriptRow> {
@@ -887,6 +1067,374 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
+    }
+
+    // ── Proposals (Natural-Language Drafts before Coding) ────────────────
+
+    pub async fn create_proposal(&self, new: &NewProposal) -> Result<ProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            INSERT INTO proposals (
+                chat_id, thread_id, reply_to_msg_id, reply_context_json,
+                status, prompt_history_json, proposal_markdown, proposed_spec_json,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6, ?7, ?8, ?8)
+            "#,
+        )
+        .bind(new.chat_id)
+        .bind(new.thread_id)
+        .bind(new.reply_to_msg_id)
+        .bind(&new.reply_context_json)
+        .bind(&new.prompt_history_json)
+        .bind(&new.proposal_markdown)
+        .bind(&new.proposed_spec_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        let id = res.last_insert_rowid();
+        self.get_proposal(id)
+            .await?
+            .context("Newly created proposal missing")
+    }
+
+    pub async fn get_proposal(&self, id: i64) -> Result<Option<ProposalRow>> {
+        let row = sqlx::query_as::<_, ProposalRow>("SELECT * FROM proposals WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row)
+    }
+
+    pub async fn get_proposal_by_bot_msg(
+        &self,
+        chat_id: i64,
+        bot_msg_id: i64,
+    ) -> Result<Option<ProposalRow>> {
+        let row = sqlx::query_as::<_, ProposalRow>(
+            "SELECT * FROM proposals WHERE chat_id = ?1 AND bot_msg_id = ?2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(chat_id)
+        .bind(bot_msg_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_latest_pending_proposal_for_scope(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<Option<ProposalRow>> {
+        let row = sqlx::query_as::<_, ProposalRow>(
+            r#"
+            SELECT * FROM proposals
+            WHERE chat_id = ?1
+              AND ((?2 IS NULL AND thread_id IS NULL) OR thread_id = ?2)
+              AND status IN ('pending', 'steering')
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(chat_id)
+        .bind(thread_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_proposals(&self, limit: i64) -> Result<Vec<ProposalRow>> {
+        let rows = sqlx::query_as::<_, ProposalRow>(
+            "SELECT * FROM proposals ORDER BY updated_at DESC, id DESC LIMIT ?1",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_proposal_content(
+        &self,
+        id: i64,
+        prompt_history_json: &str,
+        proposal_markdown: &str,
+        proposed_spec_json: Option<&str>,
+    ) -> Result<ProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE proposals SET
+                prompt_history_json = ?1,
+                proposal_markdown = ?2,
+                proposed_spec_json = ?3,
+                status = 'pending',
+                updated_at = ?4
+            WHERE id = ?5
+            "#,
+        )
+        .bind(prompt_history_json)
+        .bind(proposal_markdown)
+        .bind(proposed_spec_json)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.get_proposal(id)
+            .await?
+            .context("Updated proposal missing")
+    }
+
+    pub async fn set_proposal_bot_msg(&self, id: i64, bot_msg_id: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE proposals SET bot_msg_id = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(bot_msg_id)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn set_proposal_status(&self, id: i64, status: &str) -> Result<ProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE proposals SET status = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(status)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.get_proposal(id)
+            .await?
+            .with_context(|| format!("Proposal #{id} not found"))
+    }
+
+    pub async fn mark_proposal_implemented(
+        &self,
+        id: i64,
+        script_id: i64,
+    ) -> Result<ProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE proposals SET status = 'implemented', script_id = ?1, updated_at = ?2 WHERE id = ?3",
+        )
+        .bind(script_id)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.get_proposal(id)
+            .await?
+            .with_context(|| format!("Proposal #{id} not found"))
+    }
+
+    // ── Runtime Error Fix Proposals ──────────────────────────────────────
+
+    pub async fn create_fix_proposal(&self, new: &NewFixProposal) -> Result<FixProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        let caps_json = serde_json::to_string(&new.proposed_capabilities)?;
+        let res = sqlx::query(
+            r#"
+            INSERT INTO script_fix_proposals (
+                script_id, run_id, from_version, chat_id, thread_id,
+                status, error_summary, diagnosis_text, fix_summary,
+                proposed_code, proposed_capabilities_json, steering_history_json,
+                created_at, updated_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
+            "#,
+        )
+        .bind(new.script_id)
+        .bind(new.run_id)
+        .bind(new.from_version)
+        .bind(new.chat_id)
+        .bind(new.thread_id)
+        .bind(&new.error_summary)
+        .bind(&new.diagnosis_text)
+        .bind(&new.fix_summary)
+        .bind(&new.proposed_code)
+        .bind(&caps_json)
+        .bind(&new.steering_history_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        let id = res.last_insert_rowid();
+        self.get_fix_proposal(id)
+            .await?
+            .context("Newly created fix proposal missing")
+    }
+
+    pub async fn get_fix_proposal(&self, id: i64) -> Result<Option<FixProposalRow>> {
+        let row = sqlx::query_as::<_, FixProposalRow>(
+            "SELECT * FROM script_fix_proposals WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_fix_proposal_by_bot_msg(
+        &self,
+        chat_id: i64,
+        bot_msg_id: i64,
+    ) -> Result<Option<FixProposalRow>> {
+        let row = sqlx::query_as::<_, FixProposalRow>(
+            "SELECT * FROM script_fix_proposals WHERE chat_id = ?1 AND bot_msg_id = ?2 ORDER BY id DESC LIMIT 1",
+        )
+        .bind(chat_id)
+        .bind(bot_msg_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_latest_pending_fix_for_scope(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<Option<FixProposalRow>> {
+        let row = sqlx::query_as::<_, FixProposalRow>(
+            r#"
+            SELECT * FROM script_fix_proposals
+            WHERE chat_id = ?1
+              AND ((?2 IS NULL AND thread_id IS NULL) OR thread_id = ?2)
+              AND status = 'pending'
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(chat_id)
+        .bind(thread_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_fix_proposals(&self, limit: i64) -> Result<Vec<FixProposalRow>> {
+        let rows = sqlx::query_as::<_, FixProposalRow>(
+            "SELECT * FROM script_fix_proposals ORDER BY created_at DESC, id DESC LIMIT ?1",
+        )
+        .bind(limit.clamp(1, 200))
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn update_fix_proposal(
+        &self,
+        id: i64,
+        diagnosis_text: &str,
+        fix_summary: &str,
+        proposed_code: &str,
+        proposed_capabilities: &[String],
+        steering_history_json: &str,
+    ) -> Result<FixProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        let caps_json = serde_json::to_string(proposed_capabilities)?;
+        sqlx::query(
+            r#"
+            UPDATE script_fix_proposals SET
+                diagnosis_text = ?1,
+                fix_summary = ?2,
+                proposed_code = ?3,
+                proposed_capabilities_json = ?4,
+                steering_history_json = ?5,
+                status = 'pending',
+                updated_at = ?6
+            WHERE id = ?7
+            "#,
+        )
+        .bind(diagnosis_text)
+        .bind(fix_summary)
+        .bind(proposed_code)
+        .bind(&caps_json)
+        .bind(steering_history_json)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.get_fix_proposal(id)
+            .await?
+            .with_context(|| format!("Fix proposal #{id} not found"))
+    }
+
+    pub async fn set_fix_proposal_bot_msg(&self, id: i64, bot_msg_id: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE script_fix_proposals SET bot_msg_id = ?1, updated_at = ?2 WHERE id = ?3",
+        )
+        .bind(bot_msg_id)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn set_fix_proposal_status(&self, id: i64, status: &str) -> Result<FixProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE script_fix_proposals SET status = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(status)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.get_fix_proposal(id)
+            .await?
+            .with_context(|| format!("Fix proposal #{id} not found"))
+    }
+
+    // ── Bot-Sent Message Registry (Non-Impersonation Guard) ──────────────
+
+    pub async fn record_bot_sent_message(
+        &self,
+        chat_id: i64,
+        msg_id: i32,
+        script_id: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT OR REPLACE INTO bot_sent_messages (chat_id, msg_id, script_id, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+        )
+        .bind(chat_id)
+        .bind(msg_id as i64)
+        .bind(script_id)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn is_bot_sent_message(
+        &self,
+        chat_id: i64,
+        msg_id: i32,
+        script_id: Option<i64>,
+    ) -> Result<bool> {
+        let count: i64 = match script_id {
+            Some(sid) => {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM bot_sent_messages WHERE chat_id = ?1 AND msg_id = ?2 AND script_id = ?3",
+                )
+                .bind(chat_id)
+                .bind(msg_id as i64)
+                .bind(sid)
+                .fetch_one(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM bot_sent_messages WHERE chat_id = ?1 AND msg_id = ?2",
+                )
+                .bind(chat_id)
+                .bind(msg_id as i64)
+                .fetch_one(&self.pool)
+                .await?
+            }
+        };
+        Ok(count > 0)
     }
 }
 

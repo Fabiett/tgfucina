@@ -4,6 +4,7 @@ pub mod dashboard;
 pub mod db;
 pub mod format;
 pub mod generator;
+pub mod harness;
 pub mod llm;
 pub mod runner;
 pub mod sandbox;

@@ -1,10 +1,15 @@
 use super::DashboardState;
 use crate::db::ScriptUpdate;
+use crate::format::is_branded_bot_message;
 use crate::generator::{
-    generate_new_script, normalize_and_validate_cron, revise_existing_script,
+    accept_and_apply_fix_proposal, create_script_proposal, generate_new_script,
+    implement_proposal, normalize_and_validate_cron, revise_existing_script, steer_fix_proposal,
+    steer_script_proposal,
 };
 use crate::sandbox::capabilities::{capability_warnings, parse_capabilities};
+use crate::sandbox::db::SandboxDb;
 use crate::sandbox::{validate_script, EntryPoint};
+use crate::tg::{HistoryQuery, ScriptScope, TgMessage};
 use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
@@ -27,6 +32,24 @@ pub async fn healthz(State(state): State<Arc<DashboardState>>) -> impl IntoRespo
     let scripts = state.runner.db.list_scripts().await.unwrap_or_default();
     let active_scripts = scripts.iter().filter(|s| s.status == "active").count();
     let draft_scripts = scripts.iter().filter(|s| s.status == "draft").count();
+    let pending_proposals = state
+        .runner
+        .db
+        .list_proposals(100)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.status == "pending")
+        .count();
+    let pending_fixes = state
+        .runner
+        .db
+        .list_fix_proposals(100)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|f| f.status == "pending")
+        .count();
     let llm_summary = state.runner.db.llm_usage_summary().await.ok();
 
     match state.runner.db.health_check().await {
@@ -43,6 +66,8 @@ pub async fn healthz(State(state): State<Arc<DashboardState>>) -> impl IntoRespo
                 "scripts_total": scripts.len(),
                 "scripts_active": active_scripts,
                 "scripts_draft": draft_scripts,
+                "pending_proposals": pending_proposals,
+                "pending_fixes": pending_fixes,
                 "llm_usage": llm_summary,
             })),
         ),
@@ -247,17 +272,222 @@ pub async fn generate_script(
         );
     }
 
+    let limits = state
+        .runner
+        .sandbox_limits(state.runner.config.script_job_timeout_secs);
     match generate_new_script(
+        &state.runner.db,
+        &state.runner.llm,
+        Some(state.runner.tg.clone()),
+        body.chat_id,
+        body.thread_id,
+        &body.prompt,
+        state.runner.config.script_max_writes_per_run,
+        &limits,
+        state.runner.config.harness_max_attempts,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::CREATED, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Natural-Language Proposals (Propose -> Steer -> Confirm / Deny) ──────
+
+pub async fn list_proposals(
+    State(state): State<Arc<DashboardState>>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match state.runner.db.list_proposals(q.limit).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CreateProposalBody {
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub prompt: String,
+    pub reply_to_msg_id: Option<i32>,
+}
+
+pub async fn create_proposal(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<CreateProposalBody>,
+) -> impl IntoResponse {
+    if body.prompt.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Prompt must not be empty" })),
+        );
+    }
+    let replied_msg = match body.reply_to_msg_id {
+        Some(mid) => state
+            .runner
+            .tg
+            .get_message_by_id(body.chat_id, mid)
+            .await
+            .ok()
+            .flatten(),
+        None => None,
+    };
+    match create_script_proposal(
         &state.runner.db,
         &state.runner.llm,
         body.chat_id,
         body.thread_id,
         &body.prompt,
-        state.runner.config.script_max_writes_per_run,
+        replied_msg.as_ref(),
     )
     .await
     {
         Ok(res) => (StatusCode::CREATED, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SteerBody {
+    pub feedback: String,
+}
+
+pub async fn steer_proposal(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<SteerBody>,
+) -> impl IntoResponse {
+    if body.feedback.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Steering feedback must not be empty" })),
+        );
+    }
+    match steer_script_proposal(&state.runner.db, &state.runner.llm, id, &body.feedback, None).await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn confirm_proposal(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let limits = state
+        .runner
+        .sandbox_limits(state.runner.config.script_job_timeout_secs);
+    match implement_proposal(
+        &state.runner.db,
+        &state.runner.llm,
+        Some(state.runner.tg.clone()),
+        id,
+        state.runner.config.script_max_writes_per_run,
+        &limits,
+        state.runner.config.harness_max_attempts,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn deny_proposal(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.set_proposal_status(id, "denied").await {
+        Ok(row) => (StatusCode::OK, Json(serde_json::to_value(row).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Runtime Error Fix Proposals ──────────────────────────────────────────
+
+pub async fn list_fixes(
+    State(state): State<Arc<DashboardState>>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match state.runner.db.list_fix_proposals(q.limit).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn accept_fix(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let limits = state
+        .runner
+        .sandbox_limits(state.runner.config.script_job_timeout_secs);
+    match accept_and_apply_fix_proposal(
+        &state.runner.db,
+        &state.runner.llm,
+        Some(state.runner.tg.clone()),
+        id,
+        &limits,
+        state.runner.config.harness_max_attempts,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn steer_fix(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<SteerBody>,
+) -> impl IntoResponse {
+    if body.feedback.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Steering hint must not be empty" })),
+        );
+    }
+    match steer_fix_proposal(&state.runner.db, &state.runner.llm, id, &body.feedback).await {
+        Ok(row) => (StatusCode::OK, Json(serde_json::to_value(row).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn dismiss_fix(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.set_fix_proposal_status(id, "dismissed").await {
+        Ok(row) => (StatusCode::OK, Json(serde_json::to_value(row).unwrap())),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -282,8 +512,59 @@ pub async fn revise_script(
         );
     }
 
-    match revise_existing_script(&state.runner.db, &state.runner.llm, id, &body.instruction).await {
+    let limits = state
+        .runner
+        .sandbox_limits(state.runner.config.script_job_timeout_secs);
+    match revise_existing_script(
+        &state.runner.db,
+        &state.runner.llm,
+        Some(state.runner.tg.clone()),
+        id,
+        &body.instruction,
+        None,
+        &limits,
+        state.runner.config.harness_max_attempts,
+    )
+    .await
+    {
         Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn list_script_revisions(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.list_script_revisions(id).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct RollbackBody {
+    pub version: i64,
+}
+
+pub async fn rollback_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<RollbackBody>,
+) -> impl IntoResponse {
+    match state
+        .runner
+        .db
+        .rollback_script_to_version(id, body.version)
+        .await
+    {
+        Ok(script) => (StatusCode::OK, Json(serde_json::to_value(script).unwrap())),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -383,7 +664,12 @@ pub async fn update_script_manual(
             .clamp(1, 25),
     };
 
-    match state.runner.db.revise_script(id, &upd).await {
+    match state
+        .runner
+        .db
+        .revise_script_with_meta(id, &upd, "Manual code edit", "manual_edit", None, false)
+        .await
+    {
         Ok(script) => {
             let warnings = capability_warnings(&caps_set);
             (
@@ -465,7 +751,47 @@ pub async fn run_script(
 
     let entry = match script.trigger_kind.as_str() {
         "cron" => EntryPoint::OnSchedule,
+        "on_message" => EntryPoint::OnMessage,
         _ => EntryPoint::Run,
+    };
+
+    let incoming = if entry == EntryPoint::OnMessage {
+        let scope = ScriptScope {
+            chat_id: script.chat_id,
+            thread_id: script.thread_id,
+        };
+        let recent = state
+            .runner
+            .tg
+            .get_messages(
+                &scope,
+                HistoryQuery {
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .await
+            .ok()
+            .and_then(|msgs| {
+                msgs.into_iter()
+                    .find(|m| !is_branded_bot_message(&m.text))
+            });
+        Some(recent.unwrap_or_else(|| TgMessage {
+            id: 1,
+            chat_id: script.chat_id,
+            thread_id: script.thread_id.unwrap_or(0),
+            sender_id: Some(1001),
+            sender_name: "SampleUser".into(),
+            sender_username: Some("sample".into()),
+            sender_is_bot: false,
+            text: "Sample dry-run message".into(),
+            date_unix: chrono::Utc::now().timestamp(),
+            outgoing: false,
+            reply_to_msg_id: None,
+            reactions: vec![],
+        }))
+    } else {
+        None
     };
 
     match state
@@ -474,7 +800,7 @@ pub async fn run_script(
             &script,
             entry,
             if q.dry_run { "web_dry_run" } else { "web_manual" },
-            None,
+            incoming,
             q.dry_run,
         )
         .await
@@ -492,11 +818,83 @@ pub async fn delete_script(
     Path(id): Path<i64>,
 ) -> impl IntoResponse {
     match state.runner.db.delete_script(id).await {
-        Ok(true) => (StatusCode::OK, Json(serde_json::json!({ "deleted": true }))),
+        Ok(true) => {
+            let _ = SandboxDb::reset_script_db(&state.runner.config.sandbox_db_dir, id);
+            (StatusCode::OK, Json(serde_json::json!({ "deleted": true })))
+        }
         Ok(false) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("Script #{id} not found") })),
         ),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Per-Sandbox SQLite DB Explorer ───────────────────────────────────────
+
+pub async fn inspect_script_db(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match SandboxDb::inspect_stats(
+        &state.runner.config.sandbox_db_dir,
+        id,
+        state.runner.config.script_db_max_mb,
+    )
+    .await
+    {
+        Ok(stats) => (StatusCode::OK, Json(serde_json::to_value(stats).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DbQueryBody {
+    pub sql: String,
+}
+
+pub async fn query_script_db(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<DbQueryBody>,
+) -> impl IntoResponse {
+    let db = match SandboxDb::open_for_script(
+        &state.runner.config.sandbox_db_dir,
+        id,
+        state.runner.config.script_db_max_mb,
+        true,
+    )
+    .await
+    {
+        Ok(d) => d,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+    match db.query(&body.sql, &[], true).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::json!({ "rows": rows }))),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn reset_script_db(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match SandboxDb::reset_script_db(&state.runner.config.sandbox_db_dir, id) {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "reset": true }))),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),

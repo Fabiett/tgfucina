@@ -86,6 +86,12 @@ pub struct SendOpts {
     pub parse_mode: Option<String>,
     pub reply_to: Option<i32>,
     pub silent: bool,
+    /// Optional script slug stamped into the Rust-enforced `⚒️ tgfucina · <label>` badge.
+    #[serde(default)]
+    pub script_label: Option<String>,
+    /// Optional script ID recorded in `bot_sent_messages` to restrict `edit_message`.
+    #[serde(default)]
+    pub script_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,9 +1,11 @@
 pub mod capabilities;
+pub mod db;
 
 use crate::db::{Db, NewLlmUsage, ScriptRow};
-use crate::format::truncate_chars;
+use crate::format::{truncate_chars, BOT_REACTION_EMOJI};
 use crate::llm::{ChatTurn, LlmClient, LlmRequest, Role};
 use crate::sandbox::capabilities::{parse_capabilities, Capability};
+use crate::sandbox::db::SandboxDb;
 use crate::tg::{HistoryQuery, ScriptScope, SendOpts, TgGateway, TgMessage};
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
@@ -11,10 +13,11 @@ use rquickjs::function::Async;
 use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Function, Promise, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OnceCell};
 
 const MAX_LOG_BYTES: usize = 32 * 1024;
 const MAX_STACK_BYTES: usize = 512 * 1024;
@@ -62,15 +65,21 @@ pub struct SandboxLimits {
     pub timeout: Duration,
     pub max_writes: usize,
     pub daily_llm_call_limit: i64,
+    pub sandbox_db_dir: PathBuf,
+    pub sandbox_db_max_mb: usize,
 }
 
 struct SharedRunState {
     script_id: i64,
+    script_name: String,
     scope: ScriptScope,
     capabilities: BTreeSet<Capability>,
     dry_run: bool,
     max_writes: usize,
     daily_llm_call_limit: i64,
+    sandbox_db_dir: PathBuf,
+    sandbox_db_max_mb: usize,
+    sandbox_db: OnceCell<SandboxDb>,
     writes_used: AtomicUsize,
     llm_calls: AtomicI64,
     llm_tokens: AtomicI64,
@@ -82,6 +91,19 @@ struct SharedRunState {
 }
 
 impl SharedRunState {
+    async fn get_sandbox_db(&self) -> Result<&SandboxDb> {
+        self.sandbox_db
+            .get_or_try_init(|| async {
+                SandboxDb::open_for_script(
+                    &self.sandbox_db_dir,
+                    self.script_id,
+                    self.sandbox_db_max_mb,
+                    self.dry_run,
+                )
+                .await
+            })
+            .await
+    }
     async fn append_log(&self, level: &str, msg: &str) {
         let mut guard = self.logs.lock().await;
         if guard.len() >= MAX_LOG_BYTES {
@@ -164,11 +186,11 @@ function __unwrap(raw) {
 
 globalThis.tg = Object.freeze({
   getMessages: async (opts) => __unwrap(await __host_tg_get_messages(JSON.stringify(opts || {}))),
+  getMessage: async (msgId) => __unwrap(await __host_tg_get_message(Number(msgId))),
   searchMessages: async (query, limit) => __unwrap(await __host_tg_search_messages(String(query || ""), Number(limit || 50))),
   sendMessage: async (text, opts) => __unwrap(await __host_tg_send_message(String(text ?? ""), JSON.stringify(opts || {}))),
   editMessage: async (msgId, text, opts) => __unwrap(await __host_tg_edit_message(Number(msgId), String(text ?? ""), JSON.stringify(opts || {}))),
-  deleteMessage: async (msgId) => __unwrap(await __host_tg_delete_message(Number(msgId))),
-  react: async (msgId, emoji) => __unwrap(await __host_tg_react(Number(msgId), String(emoji || ""))),
+  react: async (msgId) => __unwrap(await __host_tg_react(Number(msgId))),
 });
 
 globalThis.kv = Object.freeze({
@@ -177,6 +199,12 @@ globalThis.kv = Object.freeze({
   delete: async (key) => __unwrap(await __host_kv_delete(String(key))),
   list: async (prefix) => __unwrap(await __host_kv_list(String(prefix || ""))),
   incr: async (key, delta) => __unwrap(await __host_kv_incr(String(key), Number(delta === undefined ? 1 : delta))),
+});
+
+globalThis.db = Object.freeze({
+  exec: async (sql, params) => __unwrap(await __host_db_exec(String(sql ?? ""), JSON.stringify(Array.isArray(params) ? params : []))),
+  query: async (sql, params) => __unwrap(await __host_db_query(String(sql ?? ""), JSON.stringify(Array.isArray(params) ? params : []))),
+  queryOne: async (sql, params) => __unwrap(await __host_db_query_one(String(sql ?? ""), JSON.stringify(Array.isArray(params) ? params : []))),
 });
 
 globalThis.llm = Object.freeze({
@@ -298,11 +326,15 @@ pub async fn execute_script(
 
     let shared = Arc::new(SharedRunState {
         script_id: script.id,
+        script_name: script.name.clone(),
         scope,
         capabilities: caps,
         dry_run,
         max_writes: (script.max_writes_per_run.max(1) as usize).min(limits.max_writes),
         daily_llm_call_limit: limits.daily_llm_call_limit,
+        sandbox_db_dir: limits.sandbox_db_dir,
+        sandbox_db_max_mb: limits.sandbox_db_max_mb,
+        sandbox_db: OnceCell::new(),
         writes_used: AtomicUsize::new(0),
         llm_calls: AtomicI64::new(0),
         llm_tokens: AtomicI64::new(0),
@@ -540,6 +572,37 @@ fn register_host_functions<'js>(
         globals.set("__host_tg_get_messages", f)?;
     }
 
+    // __host_tg_get_message(msg_id)
+    {
+        let s = shared.clone();
+        let f = Function::new(
+            ctx.clone(),
+            Async(move |msg_id: f64| {
+                let s = s.clone();
+                async move {
+                    if let Err(e) = s.require_cap(Capability::ReadHistory) {
+                        return host_err(e);
+                    }
+                    let id = msg_id as i32;
+                    match s.tg.get_message_by_id(s.scope.chat_id, id).await {
+                        Ok(Some(msg)) => {
+                            if let Some(expected_thread) = s.scope.thread_id {
+                                if msg.thread_id != expected_thread {
+                                    return host_ok(serde_json::Value::Null);
+                                }
+                            }
+                            host_ok(serde_json::to_value(msg).unwrap_or_default())
+                        }
+                        Ok(None) => host_ok(serde_json::Value::Null),
+                        Err(e) => host_err(e),
+                    }
+                }
+            }),
+        )
+        .map_err(|e| anyhow!("Failed binding __host_tg_get_message: {e}"))?;
+        globals.set("__host_tg_get_message", f)?;
+    }
+
     // __host_tg_search_messages(query, limit)
     {
         let s = shared.clone();
@@ -582,6 +645,8 @@ fn register_host_functions<'js>(
                         parse_mode: opts.parse_mode,
                         reply_to: opts.reply_to,
                         silent: opts.silent.unwrap_or(false),
+                        script_label: Some(s.script_name.clone()),
+                        script_id: Some(s.script_id),
                     };
                     if s.dry_run {
                         let preview = truncate_chars(&text, 240);
@@ -646,6 +711,8 @@ fn register_host_functions<'js>(
                         parse_mode: opts.parse_mode,
                         reply_to: None,
                         silent: opts.silent.unwrap_or(false),
+                        script_label: Some(s.script_name.clone()),
+                        script_id: Some(s.script_id),
                     };
                     if s.dry_run {
                         s.append_log(
@@ -682,59 +749,12 @@ fn register_host_functions<'js>(
         globals.set("__host_tg_edit_message", f)?;
     }
 
-    // __host_tg_delete_message(msg_id)
+    // __host_tg_react(msg_id) — Rust enforces 🤖 reaction exclusively
     {
         let s = shared.clone();
         let f = Function::new(
             ctx.clone(),
             Async(move |msg_id: f64| {
-                let s = s.clone();
-                async move {
-                    if let Err(e) = s.require_cap(Capability::DeleteMessage) {
-                        return host_err(e);
-                    }
-                    if let Err(e) = s.consume_write_slot() {
-                        return host_err(e);
-                    }
-                    let id = msg_id as i32;
-                    if s.dry_run {
-                        s.append_log("dry-run", &format!("Would deleteMessage #{id}"))
-                            .await;
-                        s.push_action(RecordedAction {
-                            action: "delete_message".into(),
-                            simulated: true,
-                            summary: format!("Delete message #{id}"),
-                            details: serde_json::json!({ "msg_id": id }),
-                        })
-                        .await;
-                        return host_ok(serde_json::json!({ "ok": true, "simulated": true }));
-                    }
-                    match s.tg.delete_message(&s.scope, id).await {
-                        Ok(()) => {
-                            s.push_action(RecordedAction {
-                                action: "delete_message".into(),
-                                simulated: false,
-                                summary: format!("Deleted message #{id}"),
-                                details: serde_json::json!({ "msg_id": id }),
-                            })
-                            .await;
-                            host_ok(serde_json::json!({ "ok": true, "simulated": false }))
-                        }
-                        Err(e) => host_err(e),
-                    }
-                }
-            }),
-        )
-        .map_err(|e| anyhow!("Failed binding __host_tg_delete_message: {e}"))?;
-        globals.set("__host_tg_delete_message", f)?;
-    }
-
-    // __host_tg_react(msg_id, emoji)
-    {
-        let s = shared.clone();
-        let f = Function::new(
-            ctx.clone(),
-            Async(move |msg_id: f64, emoji: String| {
                 let s = s.clone();
                 async move {
                     if let Err(e) = s.require_cap(Capability::React) {
@@ -745,27 +765,30 @@ fn register_host_functions<'js>(
                     }
                     let id = msg_id as i32;
                     if s.dry_run {
-                        s.append_log("dry-run", &format!("Would react {emoji} on #{id}"))
-                            .await;
+                        s.append_log(
+                            "dry-run",
+                            &format!("Would react {BOT_REACTION_EMOJI} on #{id}"),
+                        )
+                        .await;
                         s.push_action(RecordedAction {
                             action: "react".into(),
                             simulated: true,
-                            summary: format!("React {emoji} on #{id}"),
-                            details: serde_json::json!({ "msg_id": id, "emoji": emoji }),
+                            summary: format!("React {BOT_REACTION_EMOJI} on #{id}"),
+                            details: serde_json::json!({ "msg_id": id, "emoji": BOT_REACTION_EMOJI }),
                         })
                         .await;
-                        return host_ok(serde_json::json!({ "ok": true, "simulated": true }));
+                        return host_ok(serde_json::json!({ "ok": true, "emoji": BOT_REACTION_EMOJI, "simulated": true }));
                     }
-                    match s.tg.react(&s.scope, id, &emoji).await {
+                    match s.tg.react(&s.scope, id).await {
                         Ok(()) => {
                             s.push_action(RecordedAction {
                                 action: "react".into(),
                                 simulated: false,
-                                summary: format!("Reacted {emoji} on #{id}"),
-                                details: serde_json::json!({ "msg_id": id, "emoji": emoji }),
+                                summary: format!("Reacted {BOT_REACTION_EMOJI} on #{id}"),
+                                details: serde_json::json!({ "msg_id": id, "emoji": BOT_REACTION_EMOJI }),
                             })
                             .await;
-                            host_ok(serde_json::json!({ "ok": true, "simulated": false }))
+                            host_ok(serde_json::json!({ "ok": true, "emoji": BOT_REACTION_EMOJI, "simulated": false }))
                         }
                         Err(e) => host_err(e),
                     }
@@ -774,6 +797,100 @@ fn register_host_functions<'js>(
         )
         .map_err(|e| anyhow!("Failed binding __host_tg_react: {e}"))?;
         globals.set("__host_tg_react", f)?;
+    }
+
+    // __host_db_exec(sql, params_json)
+    {
+        let s = shared.clone();
+        let f = Function::new(
+            ctx.clone(),
+            Async(move |sql: String, params_json: String| {
+                let s = s.clone();
+                async move {
+                    if let Err(e) = s.require_cap(Capability::DbStorage) {
+                        return host_err(e);
+                    }
+                    let params: Vec<serde_json::Value> =
+                        serde_json::from_str(&params_json).unwrap_or_default();
+                    let sb = match s.get_sandbox_db().await {
+                        Ok(db) => db,
+                        Err(e) => return host_err(e),
+                    };
+                    match sb.exec(&sql, &params).await {
+                        Ok(summary) => {
+                            if s.dry_run {
+                                s.append_log(
+                                    "dry-run",
+                                    &format!("SandboxDB(isolated) exec: {}", truncate_chars(&sql, 120)),
+                                )
+                                .await;
+                            }
+                            host_ok(serde_json::to_value(summary).unwrap_or_default())
+                        }
+                        Err(e) => host_err(e),
+                    }
+                }
+            }),
+        )
+        .map_err(|e| anyhow!("Failed binding __host_db_exec: {e}"))?;
+        globals.set("__host_db_exec", f)?;
+    }
+
+    // __host_db_query(sql, params_json)
+    {
+        let s = shared.clone();
+        let f = Function::new(
+            ctx.clone(),
+            Async(move |sql: String, params_json: String| {
+                let s = s.clone();
+                async move {
+                    if let Err(e) = s.require_cap(Capability::DbStorage) {
+                        return host_err(e);
+                    }
+                    let params: Vec<serde_json::Value> =
+                        serde_json::from_str(&params_json).unwrap_or_default();
+                    let sb = match s.get_sandbox_db().await {
+                        Ok(db) => db,
+                        Err(e) => return host_err(e),
+                    };
+                    match sb.query(&sql, &params, false).await {
+                        Ok(rows) => host_ok(serde_json::Value::Array(rows)),
+                        Err(e) => host_err(e),
+                    }
+                }
+            }),
+        )
+        .map_err(|e| anyhow!("Failed binding __host_db_query: {e}"))?;
+        globals.set("__host_db_query", f)?;
+    }
+
+    // __host_db_query_one(sql, params_json)
+    {
+        let s = shared.clone();
+        let f = Function::new(
+            ctx.clone(),
+            Async(move |sql: String, params_json: String| {
+                let s = s.clone();
+                async move {
+                    if let Err(e) = s.require_cap(Capability::DbStorage) {
+                        return host_err(e);
+                    }
+                    let params: Vec<serde_json::Value> =
+                        serde_json::from_str(&params_json).unwrap_or_default();
+                    let sb = match s.get_sandbox_db().await {
+                        Ok(db) => db,
+                        Err(e) => return host_err(e),
+                    };
+                    match sb.query_one(&sql, &params).await {
+                        Ok(Some(row)) => host_ok(row),
+                        Ok(None) => host_ok(serde_json::Value::Null),
+                        Err(e) => host_err(e),
+                    }
+                }
+            }),
+        )
+        .map_err(|e| anyhow!("Failed binding __host_db_query_one: {e}"))?;
+        globals.set("__host_db_query_one", f)?;
     }
 
     // __host_kv_get(key)
@@ -1135,6 +1252,8 @@ mod tests {
             timeout: Duration::from_secs(3),
             max_writes: 5,
             daily_llm_call_limit: 5,
+            sandbox_db_dir: std::env::temp_dir().join("tgfucina_unit_sandboxes"),
+            sandbox_db_max_mb: 2,
         }
     }
 
@@ -1280,19 +1399,19 @@ mod tests {
             });
         }
 
-        // Script attempting delete_message without capability fails
+        // Script attempting to edit a human message (not sent by tgfucina) fails with PermissionDenied
         let denied = db
             .create_script(&NewScript {
-                name: "bad-del".into(),
-                description: "tries delete".into(),
-                prompt: "delete".into(),
-                code: "async function run(ctx) { await tg.deleteMessage(10); }".into(),
+                name: "bad-edit".into(),
+                description: "tries editing owner message".into(),
+                prompt: "edit".into(),
+                code: "async function run(ctx) { await tg.editMessage(10, 'hacked'); }".into(),
                 chat_id: -100500,
                 thread_id: Some(77),
                 trigger_kind: "one_shot".into(),
                 cron_expr: None,
                 match_regex: None,
-                capabilities: vec!["read_history".into()],
+                capabilities: vec!["send_message".into()],
                 max_writes_per_run: 1,
             })
             .await
@@ -1315,6 +1434,43 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("PermissionDenied"));
+
+        // Script attempting tg.react always reacts with 🤖 and tg.deleteMessage does not exist
+        let react_script = db
+            .create_script(&NewScript {
+                name: "robot-react".into(),
+                description: "reacts with robot emoji".into(),
+                prompt: "react".into(),
+                code: "async function run(ctx) { if (typeof tg.deleteMessage !== 'undefined') throw new Error('deleteMessage must not exist'); await tg.react(10); }".into(),
+                chat_id: -100500,
+                thread_id: Some(77),
+                trigger_kind: "one_shot".into(),
+                cron_expr: None,
+                match_regex: None,
+                capabilities: vec!["react".into()],
+                max_writes_per_run: 1,
+            })
+            .await
+            .unwrap();
+        let react_res = execute_script(
+            &react_script,
+            EntryPoint::Run,
+            None,
+            false,
+            default_limits(),
+            db.clone(),
+            tg.clone(),
+            test_llm(),
+        )
+        .await;
+        assert!(react_res.ok, "react_res failed: {:?}", react_res.error);
+        {
+            let mut st = tg.state.lock().await;
+            assert_eq!(st.sent_actions.len(), 1);
+            assert_eq!(st.sent_actions[0].kind, "react");
+            assert_eq!(st.sent_actions[0].payload, "🤖");
+            st.sent_actions.clear();
+        }
 
         // Real leaderboard script: read thread 77, weight messages + reactions, store in KV, send HTML
         let board_code = r#"
@@ -1389,6 +1545,7 @@ mod tests {
         assert_eq!(actions.len(), 1);
         assert_eq!(actions[0].chat_id, -100500);
         assert_eq!(actions[0].thread_id, Some(77));
+        assert!(actions[0].payload.contains("⚒️ <b>tgfucina</b> · <code>topic-leaderboard</code>"));
         assert!(actions[0].payload.contains("Alice</b>: 7 pts"));
         assert!(actions[0].payload.contains("Bob</b>: 1 pts"));
         assert!(!actions[0].payload.contains("Charlie"));

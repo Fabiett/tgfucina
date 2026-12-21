@@ -1,4 +1,5 @@
 use crate::db::Db;
+use crate::format::{brand_bot_message, BOT_REACTION_EMOJI};
 use crate::tg::auth::user_from_grammers;
 use crate::tg::types::{
     HistoryQuery, ScriptScope, SendOpts, TgChat, TgMessage, TgReactionCount, TgTopic, TgUser,
@@ -26,6 +27,7 @@ pub trait TgGateway: Send + Sync {
     async fn list_forum_topics(&self, chat_id: i64, limit: usize) -> Result<Vec<TgTopic>>;
     async fn get_messages(&self, scope: &ScriptScope, req: HistoryQuery)
         -> Result<Vec<TgMessage>>;
+    async fn get_message_by_id(&self, chat_id: i64, msg_id: i32) -> Result<Option<TgMessage>>;
     async fn search_messages(
         &self,
         scope: &ScriptScope,
@@ -40,9 +42,9 @@ pub trait TgGateway: Send + Sync {
         text: &str,
         opts: SendOpts,
     ) -> Result<()>;
-    async fn delete_message(&self, scope: &ScriptScope, msg_id: i32) -> Result<()>;
-    async fn react(&self, scope: &ScriptScope, msg_id: i32, emoji: &str) -> Result<()>;
-    async fn send_saved_message(&self, text: &str) -> Result<()>;
+    /// Reacts strictly with the robot emoji (`🤖`) enforced in Rust so reactions cannot impersonate the owner.
+    async fn react(&self, scope: &ScriptScope, msg_id: i32) -> Result<()>;
+    async fn send_saved_message(&self, text: &str) -> Result<i32>;
 }
 
 /// Global sliding-window rate limiter protecting the personal MTProto account from FloodWait bans.
@@ -389,6 +391,20 @@ impl TgGateway for GrammersGateway {
         Ok(results)
     }
 
+    async fn get_message_by_id(&self, chat_id: i64, msg_id: i32) -> Result<Option<TgMessage>> {
+        let peer_ref = self.resolve_peer_ref(chat_id).await?;
+        let msgs = self
+            .client
+            .get_messages_by_id(peer_ref, &[msg_id])
+            .await
+            .map_err(|e| Self::map_invocation_err("get_messages_by_id", e))?;
+        Ok(msgs
+            .into_iter()
+            .flatten()
+            .next()
+            .map(|m| convert_grammers_message(&m)))
+    }
+
     async fn search_messages(
         &self,
         scope: &ScriptScope,
@@ -425,12 +441,13 @@ impl TgGateway for GrammersGateway {
     async fn send_message(&self, scope: &ScriptScope, text: &str, opts: SendOpts) -> Result<i32> {
         self.write_limiter.check_and_record().await?;
         let peer_ref = self.resolve_peer_ref(scope.chat_id).await?;
+        let branded = brand_bot_message(opts.script_label.as_deref(), text, opts.parse_mode.as_deref());
 
-        let input = build_input_message(text, &opts);
+        let input = build_input_message(&branded, &opts);
 
         // If scoped to a named forum topic (thread_id > 0), send via raw SendMessage
         // with InputReplyToMessage { top_msg_id: Some(thread_id), ... } so it always lands in the topic.
-        if let Some(thread_id) = scope.thread_id.filter(|&t| t > 0) {
+        let msg_id = if let Some(thread_id) = scope.thread_id.filter(|&t| t > 0) {
             let reply_to_msg_id = opts.reply_to.unwrap_or(thread_id as i32);
             let reply_to = tl::enums::InputReplyTo::Message(tl::types::InputReplyToMessage {
                 reply_to_msg_id,
@@ -445,7 +462,8 @@ impl TgGateway for GrammersGateway {
                 quote_rich: None,
             });
 
-            let (plain_text, entities) = parse_text_and_entities(text, opts.parse_mode.as_deref());
+            let (plain_text, entities) =
+                parse_text_and_entities(&branded, opts.parse_mode.as_deref());
             let random_id = generate_random_id();
             let updates = self
                 .client
@@ -480,20 +498,28 @@ impl TgGateway for GrammersGateway {
                 .await
                 .map_err(|e| Self::map_invocation_err("send_message_topic", e))?;
 
-            return Ok(extract_sent_msg_id(&updates));
-        }
-
-        let input = if let Some(reply_id) = opts.reply_to {
-            input.reply_to(Some(reply_id))
+            extract_sent_msg_id(&updates)
         } else {
-            input
+            let input = if let Some(reply_id) = opts.reply_to {
+                input.reply_to(Some(reply_id))
+            } else {
+                input
+            };
+            let sent = self
+                .client
+                .send_message(peer_ref, input)
+                .await
+                .map_err(|e| Self::map_invocation_err("send_message", e))?;
+            sent.id()
         };
-        let sent = self
-            .client
-            .send_message(peer_ref, input)
-            .await
-            .map_err(|e| Self::map_invocation_err("send_message", e))?;
-        Ok(sent.id())
+
+        if msg_id > 0 {
+            let _ = self
+                .db
+                .record_bot_sent_message(scope.chat_id, msg_id, opts.script_id)
+                .await;
+        }
+        Ok(msg_id)
     }
 
     async fn edit_message(
@@ -503,9 +529,20 @@ impl TgGateway for GrammersGateway {
         text: &str,
         opts: SendOpts,
     ) -> Result<()> {
+        let allowed = self
+            .db
+            .is_bot_sent_message(scope.chat_id, msg_id, opts.script_id)
+            .await
+            .unwrap_or(false);
+        if !allowed {
+            bail!(
+                "PermissionDenied: message #{msg_id} was not sent by tgfucina (cannot edit owner/other messages)"
+            );
+        }
         self.write_limiter.check_and_record().await?;
         let peer_ref = self.resolve_peer_ref(scope.chat_id).await?;
-        let input = build_input_message(text, &opts);
+        let branded = brand_bot_message(opts.script_label.as_deref(), text, opts.parse_mode.as_deref());
+        let input = build_input_message(&branded, &opts);
         self.client
             .edit_message(peer_ref, msg_id, input)
             .await
@@ -513,37 +550,33 @@ impl TgGateway for GrammersGateway {
         Ok(())
     }
 
-    async fn delete_message(&self, scope: &ScriptScope, msg_id: i32) -> Result<()> {
+    async fn react(&self, scope: &ScriptScope, msg_id: i32) -> Result<()> {
         self.write_limiter.check_and_record().await?;
         let peer_ref = self.resolve_peer_ref(scope.chat_id).await?;
         self.client
-            .delete_messages(peer_ref, &[msg_id])
-            .await
-            .map_err(|e| Self::map_invocation_err("delete_message", e))?;
-        Ok(())
-    }
-
-    async fn react(&self, scope: &ScriptScope, msg_id: i32, emoji: &str) -> Result<()> {
-        self.write_limiter.check_and_record().await?;
-        let peer_ref = self.resolve_peer_ref(scope.chat_id).await?;
-        self.client
-            .send_reactions(peer_ref, msg_id, emoji)
+            .send_reactions(peer_ref, msg_id, BOT_REACTION_EMOJI)
             .await
             .map_err(|e| Self::map_invocation_err("send_reactions", e))?;
         Ok(())
     }
 
-    async fn send_saved_message(&self, text: &str) -> Result<()> {
+    async fn send_saved_message(&self, text: &str) -> Result<i32> {
         let peer_ref = PeerRef {
             id: PeerId::self_user(),
             auth: PeerAuth::default(),
         };
-        let input = InputMessage::new().html(text).link_preview(false);
-        self.client
+        let branded = brand_bot_message(None, text, Some("html"));
+        let input = InputMessage::new().html(&branded).link_preview(false);
+        let sent = self
+            .client
             .send_message(peer_ref, input)
             .await
             .map_err(|e| Self::map_invocation_err("send_saved_message", e))?;
-        Ok(())
+        let id = sent.id();
+        if let Ok(me) = self.self_user().await {
+            let _ = self.db.record_bot_sent_message(me.id, id, None).await;
+        }
+        Ok(id)
     }
 }
 
@@ -863,6 +896,15 @@ impl TgGateway for MockTgGateway {
         Ok(filtered)
     }
 
+    async fn get_message_by_id(&self, chat_id: i64, msg_id: i32) -> Result<Option<TgMessage>> {
+        let guard = self.state.lock().await;
+        Ok(guard
+            .messages
+            .iter()
+            .find(|m| m.chat_id == chat_id && m.id == msg_id)
+            .cloned())
+    }
+
     async fn search_messages(
         &self,
         scope: &ScriptScope,
@@ -882,16 +924,17 @@ impl TgGateway for MockTgGateway {
             .collect())
     }
 
-    async fn send_message(&self, scope: &ScriptScope, text: &str, _opts: SendOpts) -> Result<i32> {
+    async fn send_message(&self, scope: &ScriptScope, text: &str, opts: SendOpts) -> Result<i32> {
         let mut guard = self.state.lock().await;
         guard.next_msg_id += 1;
         let id = guard.next_msg_id;
+        let branded = brand_bot_message(opts.script_label.as_deref(), text, opts.parse_mode.as_deref());
         guard.sent_actions.push(RecordedMockAction {
             kind: "send_message".into(),
             chat_id: scope.chat_id,
             thread_id: scope.thread_id,
             msg_id: Some(id),
-            payload: text.to_string(),
+            payload: branded,
         });
         Ok(id)
     }
@@ -901,46 +944,46 @@ impl TgGateway for MockTgGateway {
         scope: &ScriptScope,
         msg_id: i32,
         text: &str,
-        _opts: SendOpts,
+        opts: SendOpts,
     ) -> Result<()> {
         let mut guard = self.state.lock().await;
+        let was_sent_by_bot = guard.sent_actions.iter().any(|a| {
+            a.kind == "send_message" && a.chat_id == scope.chat_id && a.msg_id == Some(msg_id)
+        });
+        if !was_sent_by_bot {
+            bail!(
+                "PermissionDenied: message #{msg_id} was not sent by tgfucina (cannot edit owner/other messages)"
+            );
+        }
+        let branded = brand_bot_message(opts.script_label.as_deref(), text, opts.parse_mode.as_deref());
         guard.sent_actions.push(RecordedMockAction {
             kind: "edit_message".into(),
             chat_id: scope.chat_id,
             thread_id: scope.thread_id,
             msg_id: Some(msg_id),
-            payload: text.to_string(),
+            payload: branded,
         });
         Ok(())
     }
 
-    async fn delete_message(&self, scope: &ScriptScope, msg_id: i32) -> Result<()> {
-        let mut guard = self.state.lock().await;
-        guard.sent_actions.push(RecordedMockAction {
-            kind: "delete_message".into(),
-            chat_id: scope.chat_id,
-            thread_id: scope.thread_id,
-            msg_id: Some(msg_id),
-            payload: String::new(),
-        });
-        Ok(())
-    }
-
-    async fn react(&self, scope: &ScriptScope, msg_id: i32, emoji: &str) -> Result<()> {
+    async fn react(&self, scope: &ScriptScope, msg_id: i32) -> Result<()> {
         let mut guard = self.state.lock().await;
         guard.sent_actions.push(RecordedMockAction {
             kind: "react".into(),
             chat_id: scope.chat_id,
             thread_id: scope.thread_id,
             msg_id: Some(msg_id),
-            payload: emoji.to_string(),
+            payload: BOT_REACTION_EMOJI.to_string(),
         });
         Ok(())
     }
 
-    async fn send_saved_message(&self, text: &str) -> Result<()> {
+    async fn send_saved_message(&self, text: &str) -> Result<i32> {
         let mut guard = self.state.lock().await;
-        guard.saved_messages.push(text.to_string());
-        Ok(())
+        guard.next_msg_id += 1;
+        let id = guard.next_msg_id;
+        let branded = brand_bot_message(None, text, Some("html"));
+        guard.saved_messages.push(branded);
+        Ok(id)
     }
 }
