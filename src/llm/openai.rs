@@ -101,7 +101,7 @@ pub async fn complete(
             builder = builder.bearer_auth(api_key);
         }
         if is_openrouter {
-            builder = builder.header("X-Title", "tgforge MTProto Scripting Toolkit");
+            builder = builder.header("X-Title", "tgfucina MTProto Scripting Toolkit");
         }
         builder
     })

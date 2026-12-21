@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::time::Instant;
 
-const GENERATOR_SYSTEM_PROMPT: &str = r#"You are tgforge, an expert JavaScript engineer generating sandboxed Telegram MTProto userbot scripts for QuickJS (ES2020).
+const GENERATOR_SYSTEM_PROMPT: &str = r#"You are tgfucina, an expert JavaScript engineer generating sandboxed Telegram MTProto userbot scripts for QuickJS (ES2020).
 
 You MUST reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {

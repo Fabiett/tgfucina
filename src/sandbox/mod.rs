@@ -385,7 +385,7 @@ pub async fn execute_script(
 
         let globals = ctx.globals();
         globals
-            .set("__tgforge_ctx_json", ctx_json)
+            .set("__tgfucina_ctx_json", ctx_json)
             .map_err(|e| anyhow!("Failed setting ctx json: {e}"))?;
 
         let invoke_js = format!(
@@ -393,7 +393,7 @@ pub async fn execute_script(
                 if (typeof {entry_name} !== 'function') {{ \
                     throw new Error('Missing entrypoint function {entry_name}(ctx)'); \
                 }} \
-                const __ctx = JSON.parse(globalThis.__tgforge_ctx_json); \
+                const __ctx = JSON.parse(globalThis.__tgfucina_ctx_json); \
                 return await {entry_name}(__ctx); \
             }})()"
         );

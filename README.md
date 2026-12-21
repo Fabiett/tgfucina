@@ -1,6 +1,6 @@
-# tgforge
+# tgfucina
 
-[![CI](https://github.com/Fabiett/tgforge/actions/workflows/ci.yml/badge.svg)](https://github.com/Fabiett/tgforge/actions/workflows/ci.yml)
+[![CI](https://github.com/Fabiett/tgfucina/actions/workflows/ci.yml/badge.svg)](https://github.com/Fabiett/tgfucina/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-d4a359.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.87%2B-orange.svg)](https://www.rust-lang.org/)
 
@@ -14,12 +14,12 @@ Runs cleanly on private VPSs with **zero public inbound ports** (outbound MTProt
 
 ```mermaid
 flowchart LR
-    TG["Telegram MTProto DCs"] <-->|Outbound MTProto\ngrammers-client| Core["tgforge Rust Binary\n(grammers + axum + rquickjs)"]
+    TG["Telegram MTProto DCs"] <-->|Outbound MTProto\ngrammers-client| Core["tgfucina Rust Binary\n(grammers + axum + rquickjs)"]
     Core -->|Server Key HTTPS\nHTTP_FORCE_IPV4| LLM["LLM Provider\n(Gemini · OpenAI · Anthropic · OpenRouter)"]
-    Core <--> AppDB[("SQLite (WAL)\n/data/tgforge.db")]
-    Core <--> Sess[("MTProto Session\n/data/tgforge.session\nmode 0600")]
+    Core <--> AppDB[("SQLite (WAL)\n/data/tgfucina.db")]
+    Core <--> Sess[("MTProto Session\n/data/tgfucina.session\nmode 0600")]
 
-    TS["Phone / Laptop\n(Tailscale Mesh)"] -->|HTTPS\ntgforge.ops.example.com| Traefik["Traefik v3\n(Tailscale-Only)"]
+    TS["Phone / Laptop\n(Tailscale Mesh)"] -->|HTTPS\ntgfucina.ops.example.com| Traefik["Traefik v3\n(Tailscale-Only)"]
     Traefik -->|http://tailscale_ip:8091| Core
 
     Core -.->|Structured JSON stdout| Journald["systemd-journald"] -.-> Logs["Vector / VictoriaLogs"]
@@ -31,7 +31,7 @@ flowchart LR
 
 - **MTProto Userbot (`grammers-client`)**:
   - Operates on any Telegram group, supergroup, channel, or **Forum Topic** your account belongs to — including reading historical messages and reactions (`messages.getReplies` for topic-scoped history).
-  - Supports both interactive CLI login (`tgforge login`) and **headless Tailscale Web UI login** (Phone → Code → optional 2FA Password) with atomic `0600` session persistence.
+  - Supports both interactive CLI login (`tgfucina login`) and **headless Tailscale Web UI login** (Phone → Code → optional 2FA Password) with atomic `0600` session persistence.
 - **Prompt-to-Script Synthesis & Self-Repair**:
   - Describe what you want in plain language targeting a specific `chat_id` or `chat_id:thread_id` (via Web Studio or Saved Messages `.new`).
   - Synthesizes ES2020 JavaScript via Gemini, OpenAI, Anthropic, OpenRouter, or custom OpenAI-compatible endpoints, validates syntax & entrypoints in a throwaway QuickJS runtime, and automatically self-repairs syntax errors.
@@ -108,18 +108,18 @@ cargo test
 
 ## Private VPS Deployment (Podman Quadlets + Tailscale Traefik)
 
-1. Pull `ghcr.io/fabiett/tgforge:latest` or build locally:
+1. Pull `ghcr.io/fabiett/tgfucina:latest` or build locally:
    ```bash
-   podman build -f Containerfile -t localhost/tgforge:local .
+   podman build -f Containerfile -t localhost/tgfucina:local .
    ```
-2. Prepare `/opt/stacks/tgforge/data` (`chown 1000:1000`) and `/opt/stacks/tgforge/.env` (`chmod 0600`).
+2. Prepare `/opt/stacks/tgfucina/data` (`chown 1000:1000`) and `/opt/stacks/tgfucina/.env` (`chmod 0600`).
 3. Replace `<TAILSCALE_IPV4>` and `<ROOT_DOMAIN>` in `deploy/quadlet/`, then install:
    ```bash
-   sudo install -m 0644 deploy/quadlet/tgforge-isolated.network /etc/containers/systemd/
-   sudo install -m 0644 deploy/quadlet/tgforge.container /etc/containers/systemd/
-   sudo install -m 0644 deploy/quadlet/traefik-tgforge.yml /opt/stacks/traefik/dynamic/tgforge.yml
+   sudo install -m 0644 deploy/quadlet/tgfucina-isolated.network /etc/containers/systemd/
+   sudo install -m 0644 deploy/quadlet/tgfucina.container /etc/containers/systemd/
+   sudo install -m 0644 deploy/quadlet/traefik-tgfucina.yml /opt/stacks/traefik/dynamic/tgfucina.yml
    sudo systemctl daemon-reload
-   sudo systemctl enable --now tgforge.service
+   sudo systemctl enable --now tgfucina.service
    ```
 
 The container runs with `User=1000:1000`, `DropCapability=all`, `NoNewPrivileges=true`, `ReadOnly=true`, `PidsLimit=64`, `--memory=256m --cpus=0.5`, isolated Podman networking, and Tailscale-only port `8091`.

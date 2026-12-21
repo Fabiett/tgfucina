@@ -5,14 +5,14 @@ use grammers_mtsender::UpdatesConfiguration;
 use std::io::{self, Write};
 use std::sync::Arc;
 use std::time::Instant;
-use tgforge::commands;
-use tgforge::config::{Config, LogFormat};
-use tgforge::dashboard::{self, DashboardState};
-use tgforge::db::Db;
-use tgforge::llm::LlmClient;
-use tgforge::runner::Runner;
-use tgforge::scheduler;
-use tgforge::tg::{convert_grammers_message, AuthManager, FileSession, GrammersGateway, TgGateway};
+use tgfucina::commands;
+use tgfucina::config::{Config, LogFormat};
+use tgfucina::dashboard::{self, DashboardState};
+use tgfucina::db::Db;
+use tgfucina::llm::LlmClient;
+use tgfucina::runner::Runner;
+use tgfucina::scheduler;
+use tgfucina::tg::{convert_grammers_message, AuthManager, FileSession, GrammersGateway, TgGateway};
 use tokio::sync::watch;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -102,7 +102,7 @@ async fn main() -> Result<()> {
     if !*auth_rx.borrow() {
         tracing::info!(
             addr = %dashboard_bind,
-            "Telegram MTProto session not authorized yet — open the Tailscale dashboard to sign in (or run `tgforge login`)"
+            "Telegram MTProto session not authorized yet — open the Tailscale dashboard to sign in (or run `tgfucina login`)"
         );
         tokio::select! {
             _ = async {
@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
     // Start cron scheduler & maintenance tasks
     scheduler::spawn_background_tasks(runner.clone());
 
-    // Notify Saved Messages that tgforge is online
+    // Notify Saved Messages that tgfucina is online
     commands::notify_online(&runner).await;
 
     // Stream MTProto updates until shutdown signal or .restart command
@@ -173,7 +173,7 @@ async fn main() -> Result<()> {
         }
     };
 
-    tracing::info!(reason = %shutdown_reason, "Shutting down tgforge cleanly");
+    tracing::info!(reason = %shutdown_reason, "Shutting down tgfucina cleanly");
     if let Err(err) = stream.sync_update_state().await {
         tracing::warn!(error = %err, "Failed syncing MTProto update state on shutdown");
     }
@@ -258,7 +258,7 @@ async fn wait_for_shutdown_signal() -> &'static str {
 
 fn init_logging(format: LogFormat) {
     let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("tgforge=info,grammers=warn,tower_http=info"));
+        .unwrap_or_else(|_| EnvFilter::new("tgfucina=info,grammers=warn,tower_http=info"));
 
     match format {
         LogFormat::Json => {

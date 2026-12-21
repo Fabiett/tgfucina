@@ -1,19 +1,19 @@
-# Drop into /opt/stacks/traefik/dynamic/tgforge.yml on your VPS
-# Exposes the tgforge Control Dashboard over Tailscale-only HTTPS
+# Drop into /opt/stacks/traefik/dynamic/tgfucina.yml on your VPS
+# Exposes the tgfucina Control Dashboard over Tailscale-only HTTPS
 # using your existing *.ops.<root_domain> Let's Encrypt DNS-01 wildcard cert.
 
 http:
   routers:
-    ops-tgforge:
-      rule: "Host(`tgforge.ops.<ROOT_DOMAIN>`)"
+    ops-tgfucina:
+      rule: "Host(`tgfucina.ops.<ROOT_DOMAIN>`)"
       entryPoints: ["websecure"]
       middlewares: ["tailscale-only", "security-headers"]
-      service: ops-tgforge-svc
+      service: ops-tgfucina-svc
       tls:
         certResolver: letsencrypt-dns
 
   services:
-    ops-tgforge-svc:
+    ops-tgfucina-svc:
       loadBalancer:
         servers:
           - url: "http://<TAILSCALE_IPV4>:8091"

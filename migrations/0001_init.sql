@@ -1,4 +1,4 @@
--- tgforge initial SQLite schema
+-- tgfucina initial SQLite schema
 
 CREATE TABLE IF NOT EXISTS known_chats (
     chat_id INTEGER PRIMARY KEY,

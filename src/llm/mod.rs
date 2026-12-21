@@ -150,7 +150,7 @@ impl LlmClient {
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(90))
-            .user_agent(concat!("tgforge/", env!("CARGO_PKG_VERSION")));
+            .user_agent(concat!("tgfucina/", env!("CARGO_PKG_VERSION")));
 
         if force_ipv4 {
             builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));

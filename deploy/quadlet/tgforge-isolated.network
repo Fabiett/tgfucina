@@ -1,9 +1,0 @@
-[Unit]
-Description=Podman tgforge Isolated Network
-
-[Network]
-Driver=bridge
-Label=com.vps.network=tgforge-isolated
-
-[Install]
-WantedBy=multi-user.target

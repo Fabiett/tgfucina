@@ -23,7 +23,7 @@ pub async fn notify_online(runner: &Arc<Runner>) {
         .unwrap_or_default();
 
     let body = format!(
-        "🟢 <b>tgforge v{VERSION} online</b>\n\
+        "🟢 <b>tgfucina v{VERSION} online</b>\n\
         • Scripts: <b>{active}</b> active, <b>{drafts}</b> draft\n\
         • LLM: <code>{}/{}</code>{}\n\
         Send <code>.help</code> in Saved Messages to control scripts.",
@@ -40,7 +40,7 @@ pub async fn notify_online(runner: &Arc<Runner>) {
 pub async fn notify_offline(runner: &Arc<Runner>, reason: &str) {
     let uptime = runner.started_at.elapsed().as_secs();
     let body = format!(
-        "🔴 <b>tgforge v{VERSION} going offline</b>\n\
+        "🔴 <b>tgfucina v{VERSION} going offline</b>\n\
         • Reason: <code>{}</code>\n\
         • Uptime: <b>{}s</b>",
         escape_html(reason),
@@ -79,7 +79,7 @@ pub async fn handle_command(runner: &Arc<Runner>, msg: &TgMessage) -> Result<()>
         ".errors" => handle_errors(runner).await?,
         ".restart" => {
             runner.request_shutdown("Saved Messages .restart command");
-            "🔄 <b>Restarting tgforge...</b>".to_string()
+            "🔄 <b>Restarting tgfucina...</b>".to_string()
         }
         _ => return Ok(()),
     };
@@ -97,7 +97,7 @@ fn render_help(runner: &Arc<Runner>) -> String {
         .unwrap_or_default();
 
     format!(
-        "<b>tgforge v{VERSION} — Saved Messages Commands</b>\n\
+        "<b>tgfucina v{VERSION} — Saved Messages Commands</b>\n\
         • <code>.chats [filter]</code> — List dialogs &amp; chat IDs\n\
         • <code>.topics &lt;chat_id&gt;</code> — List forum topics &amp; thread IDs\n\
         • <code>.new &lt;chat_id&gt;[:thread_id] &lt;prompt&gt;</code> — Generate draft script via LLM\n\
@@ -122,7 +122,7 @@ async fn render_status(runner: &Arc<Runner>) -> Result<String> {
     let uptime = runner.started_at.elapsed().as_secs();
 
     Ok(format!(
-        "<b>tgforge Status</b>\n\
+        "<b>tgfucina Status</b>\n\
         • Uptime: <b>{uptime}s</b>\n\
         • Scripts: <b>{active}</b> active · <b>{drafts}</b> draft · <b>{errored}</b> errored (total {})\n\
         • LLM: <code>{}/{}</code>\n\

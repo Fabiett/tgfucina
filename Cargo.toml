@@ -1,10 +1,10 @@
 [package]
-name = "tgforge"
+name = "tgfucina"
 version = "0.1.0"
 edition = "2021"
 description = "Hardened Rust MTProto userbot scripting toolkit with embedded QuickJS sandbox, LLM prompt-to-script synthesis, and Tailscale web dashboard"
 license = "MIT"
-repository = "https://github.com/Fabiett/tgforge"
+repository = "https://github.com/Fabiett/tgfucina"
 readme = "README.md"
 keywords = ["telegram", "mtproto", "userbot", "quickjs", "sandbox"]
 categories = ["command-line-utilities", "web-programming"]

@@ -88,11 +88,11 @@ impl Config {
 
         let tg_session_path = PathBuf::from(
             std::env::var("TG_SESSION_PATH")
-                .unwrap_or_else(|_| "/data/tgforge.session".to_string()),
+                .unwrap_or_else(|_| "/data/tgfucina.session".to_string()),
         );
 
         let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or_else(|_| "sqlite:///data/tgforge.db?mode=rwc".to_string());
+            .unwrap_or_else(|_| "sqlite:///data/tgfucina.db?mode=rwc".to_string());
 
         let llm_provider = std::env::var("LLM_PROVIDER")
             .unwrap_or_else(|_| "gemini".to_string())
@@ -186,7 +186,7 @@ impl Config {
         Self {
             tg_api_id: 12345,
             tg_api_hash: SecretString::new("testhash".to_string()),
-            tg_session_path: PathBuf::from("/tmp/tgforge_test.session"),
+            tg_session_path: PathBuf::from("/tmp/tgfucina_test.session"),
             database_url: "sqlite::memory:".to_string(),
             llm_provider: "gemini".to_string(),
             llm_model: "gemini-2.5-flash".to_string(),

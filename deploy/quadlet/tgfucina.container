@@ -1,40 +1,40 @@
-# Hardened standalone tgforge Podman Quadlet:
+# Hardened standalone tgfucina Podman Quadlet:
 # - Dedicated isolated network (NO access to edge.network, CrowdSec, or podman.socket)
 # - Zero Linux capabilities, no-new-privileges, read-only rootfs, non-root UID 1000
 # - Outbound MTProto to Telegram DCs (zero public inbound ports required)
 # - Web dashboard bound strictly to the host Tailscale IP (fronted by Traefik)
 #
 # Install on VPS:
-#   sudo install -m 0644 tgforge-isolated.network /etc/containers/systemd/
-#   sudo install -m 0644 tgforge.container /etc/containers/systemd/
-#   sudo systemctl daemon-reload && sudo systemctl enable --now tgforge.service
+#   sudo install -m 0644 tgfucina-isolated.network /etc/containers/systemd/
+#   sudo install -m 0644 tgfucina.container /etc/containers/systemd/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now tgfucina.service
 
 [Unit]
-Description=tgforge MTProto Userbot Scripting Toolkit & Dashboard
+Description=tgfucina MTProto Userbot Scripting Toolkit & Dashboard
 After=tailscaled.service network-online.target
 Wants=tailscaled.service network-online.target
 
 [Container]
-Image=ghcr.io/fabiett/tgforge:latest
-ContainerName=tgforge
+Image=ghcr.io/fabiett/tgfucina:latest
+ContainerName=tgfucina
 User=1000:1000
 DropCapability=all
 NoNewPrivileges=true
 ReadOnly=true
 PidsLimit=64
 PodmanArgs=--memory=256m --cpus=0.5
-EnvironmentFile=/opt/stacks/tgforge/.env
+EnvironmentFile=/opt/stacks/tgfucina/.env
 Environment=TZ=UTC
-Environment=DATABASE_URL=sqlite:///data/tgforge.db?mode=rwc
-Environment=TG_SESSION_PATH=/data/tgforge.session
+Environment=DATABASE_URL=sqlite:///data/tgfucina.db?mode=rwc
+Environment=TG_SESSION_PATH=/data/tgfucina.session
 Environment=DASHBOARD_BIND=0.0.0.0:8080
 Environment=LOG_FORMAT=json
 # Replace <TAILSCALE_IPV4> with your VPS Tailscale IP (e.g. 100.x.y.z)
 PublishPort=<TAILSCALE_IPV4>:8091:8080
-Volume=/opt/stacks/tgforge/data:/data:rw
+Volume=/opt/stacks/tgfucina/data:/data:rw
 Tmpfs=/tmp:size=64m,nosuid
-Network=tgforge-isolated.network
-Label=com.vps.service=tgforge
+Network=tgfucina-isolated.network
+Label=com.vps.service=tgfucina
 Label=com.vps.isolation=strict
 
 [Service]

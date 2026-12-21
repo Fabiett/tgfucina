@@ -1,0 +1,9 @@
+[Unit]
+Description=Podman tgfucina Isolated Network
+
+[Network]
+Driver=bridge
+Label=com.vps.network=tgfucina-isolated
+
+[Install]
+WantedBy=multi-user.target

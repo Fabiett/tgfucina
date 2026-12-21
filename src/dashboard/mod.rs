@@ -53,7 +53,7 @@ pub fn build_router(state: Arc<DashboardState>) -> Router {
 pub async fn serve(bind: SocketAddr, state: Arc<DashboardState>) -> anyhow::Result<()> {
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    tracing::info!(addr = %bind, "tgforge Tailscale dashboard listening");
+    tracing::info!(addr = %bind, "tgfucina Tailscale dashboard listening");
     axum::serve(listener, app).await?;
     Ok(())
 }
