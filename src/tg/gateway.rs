@@ -45,6 +45,7 @@ pub trait TgGateway: Send + Sync {
     /// Reacts strictly with the robot emoji (`🤖`) enforced in Rust so reactions cannot impersonate the owner.
     async fn react(&self, scope: &ScriptScope, msg_id: i32) -> Result<()>;
     async fn send_saved_message(&self, text: &str) -> Result<i32>;
+    async fn edit_saved_message(&self, msg_id: i32, text: &str) -> Result<()>;
 }
 
 /// Global sliding-window rate limiter protecting the personal MTProto account from FloodWait bans.
@@ -590,6 +591,37 @@ impl TgGateway for GrammersGateway {
         }
         Ok(id)
     }
+
+    async fn edit_saved_message(&self, msg_id: i32, text: &str) -> Result<()> {
+        let me = self.self_user().await?;
+        let allowed = self
+            .db
+            .is_bot_sent_message(me.id, msg_id, None)
+            .await
+            .unwrap_or(false);
+        if !allowed {
+            bail!(
+                "PermissionDenied: Saved Message #{msg_id} was not sent by tgfucina (cannot edit owner messages)"
+            );
+        }
+        self.write_limiter.check_and_record().await?;
+        let peer_ref = PeerRef {
+            id: PeerId::self_user(),
+            auth: PeerAuth::default(),
+        };
+        let branded = brand_bot_message(None, text, Some("html"));
+        let (plain_text, entities) =
+            parse_and_clamp_message(&branded, Some("html"), TELEGRAM_MAX_UTF16);
+        let input = InputMessage::new()
+            .text(plain_text)
+            .fmt_entities(entities)
+            .link_preview(false);
+        self.client
+            .edit_message(peer_ref, msg_id, input)
+            .await
+            .map_err(|e| Self::map_invocation_err("edit_saved_message", e))?;
+        Ok(())
+    }
 }
 
 /// Safe UTF-16 code-unit ceiling below Telegram's hard 4,096 limit so
@@ -1111,8 +1143,37 @@ impl TgGateway for MockTgGateway {
         guard.next_msg_id += 1;
         let id = guard.next_msg_id;
         let branded = brand_bot_message(None, text, Some("html"));
-        guard.saved_messages.push(branded);
+        guard.saved_messages.push(branded.clone());
+        guard.sent_actions.push(RecordedMockAction {
+            kind: "send_saved_message".into(),
+            chat_id: 42,
+            thread_id: None,
+            msg_id: Some(id),
+            payload: branded,
+        });
         Ok(id)
+    }
+
+    async fn edit_saved_message(&self, msg_id: i32, text: &str) -> Result<()> {
+        let mut guard = self.state.lock().await;
+        let was_sent_by_bot = guard.sent_actions.iter().any(|a| {
+            a.kind == "send_saved_message" && a.chat_id == 42 && a.msg_id == Some(msg_id)
+        });
+        if !was_sent_by_bot {
+            bail!(
+                "PermissionDenied: Saved Message #{msg_id} was not sent by tgfucina (cannot edit owner messages)"
+            );
+        }
+        let branded = brand_bot_message(None, text, Some("html"));
+        guard.saved_messages.push(branded.clone());
+        guard.sent_actions.push(RecordedMockAction {
+            kind: "edit_saved_message".into(),
+            chat_id: 42,
+            thread_id: None,
+            msg_id: Some(msg_id),
+            payload: branded,
+        });
+        Ok(())
     }
 }
 

@@ -198,7 +198,49 @@ impl Runner {
                     );
                 }
 
-                // Diagnose via LLM and post concise expandable Error + Fix Proposal into the target group/topic
+                // 1. Immediately post concise error card while LLM diagnoses the failure
+                let instant_card = crate::commands::format_concise_error_diagnosing_card(
+                    script,
+                    &err_text,
+                    &result.logs,
+                    paused_by_breaker,
+                    consecutive,
+                );
+                let scope = ScriptScope {
+                    chat_id: script.chat_id,
+                    thread_id: script.thread_id,
+                };
+                let (mut sent_msg_id, used_saved_fallback) = match self
+                    .tg
+                    .send_message(
+                        &scope,
+                        &instant_card,
+                        SendOpts {
+                            parse_mode: Some("html".into()),
+                            reply_to: None,
+                            silent: true,
+                            script_label: None,
+                            script_id: None,
+                        },
+                    )
+                    .await
+                {
+                    Ok(id) if id > 0 => (Some(id), false),
+                    Ok(_) => (None, false),
+                    Err(send_err) => {
+                        tracing::warn!(
+                            script_id = script.id,
+                            error = %send_err,
+                            "Failed posting instant error card to group; falling back to Saved Messages"
+                        );
+                        match self.tg.send_saved_message(&instant_card).await {
+                            Ok(id) if id > 0 => (Some(id), true),
+                            _ => (None, true),
+                        }
+                    }
+                };
+
+                // 2. Diagnose via LLM and propose a versioned fix
                 let fix_proposal = diagnose_error_and_propose_fix(
                     &self.db,
                     &self.llm,
@@ -220,48 +262,58 @@ impl Runner {
                     consecutive,
                 );
 
-                let scope = ScriptScope {
-                    chat_id: script.chat_id,
-                    thread_id: script.thread_id,
+                // 3. Edit the instant error card in place (falling back to a fresh send if edit fails)
+                let edited_ok = match (sent_msg_id, used_saved_fallback) {
+                    (Some(mid), false) => self
+                        .tg
+                        .edit_message(
+                            &scope,
+                            mid,
+                            &card,
+                            SendOpts {
+                                parse_mode: Some("html".into()),
+                                reply_to: None,
+                                silent: true,
+                                script_label: None,
+                                script_id: None,
+                            },
+                        )
+                        .await
+                        .is_ok(),
+                    (Some(mid), true) => self.tg.edit_saved_message(mid, &card).await.is_ok(),
+                    _ => false,
                 };
-                match self
-                    .tg
-                    .send_message(
-                        &scope,
-                        &card,
-                        SendOpts {
-                            parse_mode: Some("html".into()),
-                            reply_to: None,
-                            silent: true,
-                            script_label: None,
-                            script_id: None,
-                        },
-                    )
-                    .await
-                {
-                    Ok(msg_id) => {
-                        if let Some(ref fp) = fix_proposal {
-                            let _ = self
-                                .db
-                                .set_fix_proposal_bot_msg(fp.id, msg_id as i64)
-                                .await;
-                        }
-                    }
-                    Err(send_err) => {
-                        tracing::warn!(
-                            script_id = script.id,
-                            error = %send_err,
-                            "Failed posting error card to group; falling back to Saved Messages"
-                        );
-                        if let Ok(msg_id) = self.tg.send_saved_message(&card).await {
-                            if let Some(ref fp) = fix_proposal {
-                                let _ = self
-                                    .db
-                                    .set_fix_proposal_bot_msg(fp.id, msg_id as i64)
-                                    .await;
+
+                if !edited_ok {
+                    match self
+                        .tg
+                        .send_message(
+                            &scope,
+                            &card,
+                            SendOpts {
+                                parse_mode: Some("html".into()),
+                                reply_to: None,
+                                silent: true,
+                                script_label: None,
+                                script_id: None,
+                            },
+                        )
+                        .await
+                    {
+                        Ok(id) => sent_msg_id = Some(id),
+                        Err(_) => {
+                            if let Ok(id) = self.tg.send_saved_message(&card).await {
+                                sent_msg_id = Some(id);
                             }
                         }
                     }
+                }
+
+                if let (Some(mid), Some(ref fp)) = (sent_msg_id, &fix_proposal) {
+                    let _ = self
+                        .db
+                        .set_fix_proposal_bot_msg(fp.id, mid as i64)
+                        .await;
                 }
             }
         }
@@ -406,17 +458,92 @@ mod tests {
         assert_eq!(updated.status, "errored");
         assert_eq!(updated.consecutive_errors, CIRCUIT_BREAKER_THRESHOLD);
         let actions = tg.state.lock().await.sent_actions.clone();
-        assert_eq!(actions.len(), CIRCUIT_BREAKER_THRESHOLD as usize);
-        assert_eq!(actions[0].chat_id, -1001);
-        assert_eq!(actions[0].thread_id, Some(77));
-        assert!(actions[0].payload.contains("⚒️ <b>tgfucina</b>"));
-        assert!(actions[0].payload.contains("<blockquote expandable>"));
-        assert!(actions
+        let sends: Vec<_> = actions.iter().filter(|a| a.kind == "send_message").collect();
+        let edits: Vec<_> = actions.iter().filter(|a| a.kind == "edit_message").collect();
+        assert_eq!(sends.len(), CIRCUIT_BREAKER_THRESHOLD as usize);
+        assert_eq!(edits.len(), CIRCUIT_BREAKER_THRESHOLD as usize);
+        assert_eq!(sends[0].chat_id, -1001);
+        assert_eq!(sends[0].thread_id, Some(77));
+        assert!(sends[0].payload.contains("⚒️ <b>tgfucina</b>"));
+        assert!(sends[0].payload.contains("Diagnosing error"));
+        assert_eq!(edits[0].msg_id, sends[0].msg_id);
+        assert!(edits[0].payload.contains("<blockquote expandable>"));
+        assert!(edits
             .last()
             .unwrap()
             .payload
             .contains("Auto-paused"));
         assert_eq!(db.list_error_logs(10).await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn fix_command_sends_instant_progress_message_and_edits_in_place() {
+        let cfg = Config::test_default();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let tg = Arc::new(MockTgGateway::new());
+        let llm = LlmClient::new("gemini", "gemini-2.5-flash".into(), "k".into(), None, false).unwrap();
+        let (tx, _rx) = watch::channel(None);
+        let runner = Runner::new(cfg, db.clone(), tg.clone(), llm, tx, Instant::now());
+
+        let script = db
+            .create_script(&NewScript {
+                name: "score-bot".into(),
+                description: "tracks scores".into(),
+                prompt: "track".into(),
+                code: "async function run(ctx) { throw new Error('broken'); }".into(),
+                chat_id: -100555,
+                thread_id: Some(16),
+                trigger_kind: "one_shot".into(),
+                cron_expr: None,
+                match_regex: None,
+                capabilities: vec![],
+                max_writes_per_run: 2,
+            })
+            .await
+            .unwrap();
+
+        let fp = db
+            .create_fix_proposal(&crate::db::NewFixProposal {
+                script_id: script.id,
+                run_id: None,
+                from_version: 1,
+                chat_id: -100555,
+                thread_id: Some(16),
+                error_summary: "Error: broken".into(),
+                diagnosis_text: "Always threw".into(),
+                fix_summary: "Return cleanly instead of throwing".into(),
+                proposed_code: "async function run(ctx) { log.info('fixed'); }".into(),
+                proposed_capabilities: vec![],
+                steering_history_json: "[]".into(),
+            })
+            .await
+            .unwrap();
+
+        let owner_msg = TgMessage {
+            id: 900,
+            chat_id: -100555,
+            thread_id: 16,
+            sender_id: Some(42),
+            sender_name: "Owner".into(),
+            sender_username: Some("owner".into()),
+            sender_is_bot: false,
+            text: format!(".fix {}", fp.id),
+            date_unix: 1_700_000_010,
+            outgoing: true,
+            reply_to_msg_id: None,
+            reactions: vec![],
+        };
+
+        runner.handle_incoming_message(owner_msg, 42).await;
+
+        let actions = tg.state.lock().await.sent_actions.clone();
+        assert_eq!(actions.len(), 2, "expected 1 instant send + 1 in-place edit");
+        assert_eq!(actions[0].kind, "send_message");
+        assert!(actions[0].payload.contains("Applying fix"));
+        assert_eq!(actions[1].kind, "edit_message");
+        assert_eq!(actions[1].msg_id, actions[0].msg_id);
+        assert!(actions[1].payload.contains("applied"));
+        assert!(actions[1].payload.contains("v2"));
     }
 
     #[tokio::test]

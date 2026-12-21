@@ -140,6 +140,105 @@ pub async fn send_context_reply(
         .await
 }
 
+/// Edits a previously sent `tgfucina` message in place (in Saved Messages, DM, Group, or Topic).
+pub async fn edit_context_reply(
+    runner: &Arc<Runner>,
+    invoking_msg: &TgMessage,
+    self_user_id: i64,
+    bot_msg_id: i32,
+    html_body: &str,
+) -> Result<()> {
+    if invoking_msg.chat_id == self_user_id {
+        return runner.tg.edit_saved_message(bot_msg_id, html_body).await;
+    }
+    let scope = ScriptScope {
+        chat_id: invoking_msg.chat_id,
+        thread_id: if invoking_msg.thread_id > 0 {
+            Some(invoking_msg.thread_id)
+        } else {
+            None
+        },
+    };
+    runner
+        .tg
+        .edit_message(
+            &scope,
+            bot_msg_id,
+            html_body,
+            SendOpts {
+                parse_mode: Some("html".into()),
+                reply_to: None,
+                silent: false,
+                script_label: None,
+                script_id: None,
+            },
+        )
+        .await
+}
+
+/// Sends an instant `⏳ ...` status message immediately upon command invocation and edits
+/// that exact message in place once the LLM/harness task finishes (or fails).
+struct ProgressMessage {
+    invoking_msg: TgMessage,
+    self_user_id: i64,
+    bot_msg_id: Option<i32>,
+}
+
+impl ProgressMessage {
+    async fn start(
+        runner: &Arc<Runner>,
+        invoking_msg: &TgMessage,
+        self_user_id: i64,
+        status_html: &str,
+    ) -> Self {
+        let bot_msg_id = match send_context_reply(runner, invoking_msg, self_user_id, status_html).await
+        {
+            Ok(id) if id > 0 => Some(id),
+            Ok(_) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed sending instant progress message");
+                None
+            }
+        };
+        Self {
+            invoking_msg: invoking_msg.clone(),
+            self_user_id,
+            bot_msg_id,
+        }
+    }
+
+    async fn finish(&self, runner: &Arc<Runner>, final_html: &str) -> Result<i32> {
+        if let Some(mid) = self.bot_msg_id {
+            match edit_context_reply(runner, &self.invoking_msg, self.self_user_id, mid, final_html)
+                .await
+            {
+                Ok(()) => return Ok(mid),
+                Err(err) => {
+                    tracing::warn!(
+                        msg_id = mid,
+                        error = %err,
+                        "Failed editing progress message in place; falling back to new message"
+                    );
+                }
+            }
+        }
+        send_context_reply(runner, &self.invoking_msg, self.self_user_id, final_html).await
+    }
+
+    async fn finish_error(&self, runner: &Arc<Runner>, err: &anyhow::Error) {
+        tracing::warn!(
+            error = %err,
+            chat_id = self.invoking_msg.chat_id,
+            "Failed handling command (updating progress message)"
+        );
+        let err_html = format!(
+            "❌ <code>{}</code>",
+            escape_html(&truncate_chars(&err.to_string(), 320))
+        );
+        let _ = self.finish(runner, &err_html).await;
+    }
+}
+
 /// Parses and executes a dot-command from Saved Messages, DMs, Groups, or Forum Topics.
 pub async fn handle_command(
     runner: &Arc<Runner>,
@@ -170,26 +269,81 @@ pub async fn handle_command(
             send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
         ".new" | ".propose" => {
-            let (proposal, reply) = handle_propose(runner, msg, self_user_id, args, replied_msg).await?;
-            let sent_id = send_context_reply(runner, msg, self_user_id, &reply).await?;
-            let _ = runner.db.set_proposal_bot_msg(proposal.id, sent_id as i64).await;
+            if args.is_empty() {
+                bail!(
+                    "Usage: .new <idea> (in a group/topic) or .new <chat_id>[:thread_id] <idea> (in Saved Messages)"
+                );
+            }
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Drafting proposal...</b> <i>(calling LLM)</i>",
+            )
+            .await;
+            match handle_propose(runner, msg, self_user_id, args, replied_msg).await {
+                Ok((proposal, reply)) => {
+                    let sent_id = progress.finish(runner, &reply).await?;
+                    let _ = runner.db.set_proposal_bot_msg(proposal.id, sent_id as i64).await;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
         }
         ".steer" => {
-            let (proposal, reply) = handle_steer(runner, msg, args, replied_msg).await?;
-            let sent_id = send_context_reply(runner, msg, self_user_id, &reply).await?;
-            let _ = runner.db.set_proposal_bot_msg(proposal.id, sent_id as i64).await;
+            if args.is_empty() {
+                bail!("Usage: .steer [proposal_id] <changes>");
+            }
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Steering proposal...</b> <i>(calling LLM)</i>",
+            )
+            .await;
+            match handle_steer(runner, msg, args, replied_msg).await {
+                Ok((proposal, reply)) => {
+                    let sent_id = progress.finish(runner, &reply).await?;
+                    let _ = runner.db.set_proposal_bot_msg(proposal.id, sent_id as i64).await;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
         }
         ".ok" | ".confirm" => {
-            let reply = handle_confirm_proposal(runner, msg, args).await?;
-            send_context_reply(runner, msg, self_user_id, &reply).await?;
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Building &amp; self-testing script...</b> <i>(synthesizing JS + running harness)</i>",
+            )
+            .await;
+            match handle_confirm_proposal(runner, msg, args).await {
+                Ok(reply) => {
+                    progress.finish(runner, &reply).await?;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
         }
         ".no" | ".deny" => {
             let reply = handle_deny_proposal(runner, msg, args).await?;
             send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
         ".revise" => {
-            let reply = handle_revise(runner, args, replied_msg).await?;
-            send_context_reply(runner, msg, self_user_id, &reply).await?;
+            if args.is_empty() {
+                bail!("Usage: .revise <script_id> <instruction>");
+            }
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Revising &amp; self-testing script...</b> <i>(calling LLM + running harness)</i>",
+            )
+            .await;
+            match handle_revise(runner, args, replied_msg).await {
+                Ok(reply) => {
+                    progress.finish(runner, &reply).await?;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
         }
         ".scripts" | ".list" => {
             let reply = render_scripts(runner).await?;
@@ -208,13 +362,29 @@ pub async fn handle_command(
             send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
         ".check" => {
-            let (res, reply) = handle_check(runner, msg, args, replied_msg).await?;
-            let sent_id = send_context_reply(runner, msg, self_user_id, &reply).await?;
-            if let Some(ref fp) = res.fix_proposal {
-                let _ = runner
-                    .db
-                    .set_fix_proposal_bot_msg(fp.id, sent_id as i64)
-                    .await;
+            if replied_msg.is_none() {
+                bail!(
+                    "Reply to the message you want to verify, then send: .check [script_id] [optional expected behavior]"
+                );
+            }
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Self-checking message...</b> <i>(replaying in sandbox + analyzing with LLM)</i>",
+            )
+            .await;
+            match handle_check(runner, msg, args, replied_msg).await {
+                Ok((res, reply)) => {
+                    let sent_id = progress.finish(runner, &reply).await?;
+                    if let Some(ref fp) = res.fix_proposal {
+                        let _ = runner
+                            .db
+                            .set_fix_proposal_bot_msg(fp.id, sent_id as i64)
+                            .await;
+                    }
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
             }
         }
         ".approve" => {
@@ -234,13 +404,41 @@ pub async fn handle_command(
             send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
         ".fix" => {
-            let reply = handle_accept_fix(runner, msg, args).await?;
-            send_context_reply(runner, msg, self_user_id, &reply).await?;
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Applying fix...</b> <i>(testing in self-test harness &amp; versioning)</i>",
+            )
+            .await;
+            match handle_accept_fix(runner, msg, args).await {
+                Ok(reply) => {
+                    progress.finish(runner, &reply).await?;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
         }
         ".steerfix" => {
-            let (fix, reply) = handle_steer_fix(runner, msg, args).await?;
-            let sent_id = send_context_reply(runner, msg, self_user_id, &reply).await?;
-            let _ = runner.db.set_fix_proposal_bot_msg(fix.id, sent_id as i64).await;
+            if args.is_empty() {
+                bail!("Usage: .steerfix [fix_id] <hint>");
+            }
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Refining fix proposal...</b> <i>(calling LLM)</i>",
+            )
+            .await;
+            match handle_steer_fix(runner, msg, args).await {
+                Ok((fix, reply)) => {
+                    let sent_id = progress.finish(runner, &reply).await?;
+                    let _ = runner
+                        .db
+                        .set_fix_proposal_bot_msg(fix.id, sent_id as i64)
+                        .await;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
         }
         ".dismiss" => {
             let reply = handle_dismiss_fix(runner, msg, args).await?;
@@ -1283,6 +1481,45 @@ fn format_traces_expandable(traces: &[BuildTraceRow]) -> Option<String> {
             lines.join("\n")
         ))
     }
+}
+
+/// Formats an instant runtime error card posted immediately while the LLM diagnoses
+/// the failure and prepares a fix proposal (later edited in place by `format_concise_error_fix_card`).
+pub fn format_concise_error_diagnosing_card(
+    script: &ScriptRow,
+    error_text: &str,
+    logs_text: &str,
+    paused_by_breaker: bool,
+    consecutive: i64,
+) -> String {
+    let first_err_line = error_text.lines().next().unwrap_or(error_text).trim();
+    let mut out = format!(
+        "❌ <b>#{} {}</b> (v{}): <code>{}</code>",
+        script.id,
+        escape_html(&script.name),
+        script.version,
+        escape_html(&truncate_chars(first_err_line, 110))
+    );
+    if paused_by_breaker {
+        out.push_str(&format!(" · ⚠️ Auto-paused ({consecutive}x)"));
+    }
+    out.push_str("\n⏳ <i>Diagnosing error &amp; drafting fix...</i>");
+
+    let mut expanded_parts = vec![format!(
+        "<b>Full error:</b>\n<code>{}</code>",
+        escape_html(&truncate_chars(error_text, 900))
+    )];
+    if !logs_text.trim().is_empty() {
+        expanded_parts.push(format!(
+            "<b>Logs:</b>\n<pre>{}</pre>",
+            escape_html(&truncate_chars(logs_text.trim(), 600))
+        ));
+    }
+    out.push_str(&format!(
+        "\n<blockquote expandable>{}</blockquote>",
+        expanded_parts.join("\n")
+    ));
+    out
 }
 
 /// Formats a super concise Error + LLM Fix Proposal card for group/topic delivery,
