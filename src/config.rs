@@ -273,7 +273,7 @@ pub fn derive_sandbox_db_dir(database_url: &str) -> PathBuf {
 
 pub fn default_reasoning_effort_for_provider(provider: &str) -> Option<String> {
     match provider.trim().to_lowercase().as_str() {
-        "hetzner" | "hetzner_inference" | "hetzner-inference" => Some("medium".to_string()),
+        "hetzner" | "hetzner_inference" | "hetzner-inference" => Some("low".to_string()),
         _ => None,
     }
 }

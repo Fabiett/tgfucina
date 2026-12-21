@@ -169,7 +169,7 @@ impl LlmClient {
             .map_err(|e| LlmError::Network(format!("Failed to build HTTP client: {e}")))?;
 
         let reasoning_effort = match provider {
-            Provider::Hetzner => Some("medium".to_string()),
+            Provider::Hetzner => Some("low".to_string()),
             _ => None,
         };
 
