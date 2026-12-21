@@ -137,6 +137,7 @@ pub struct LlmClient {
     model: String,
     api_key: String,
     base_url: String,
+    reasoning_effort: Option<String>,
 }
 
 impl LlmClient {
@@ -156,7 +157,7 @@ impl LlmClient {
 
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(180))
+            .timeout(Duration::from_secs(120))
             .user_agent(concat!("tgfucina/", env!("CARGO_PKG_VERSION")));
 
         if force_ipv4 {
@@ -167,13 +168,24 @@ impl LlmClient {
             .build()
             .map_err(|e| LlmError::Network(format!("Failed to build HTTP client: {e}")))?;
 
+        let reasoning_effort = match provider {
+            Provider::Hetzner => Some("medium".to_string()),
+            _ => None,
+        };
+
         Ok(Self {
             http,
             provider,
             model,
             api_key,
             base_url,
+            reasoning_effort,
         })
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
+        self.reasoning_effort = effort;
+        self
     }
 
     pub fn provider_name(&self) -> &'static str {
@@ -205,6 +217,7 @@ impl LlmClient {
                     &self.model,
                     req,
                     false,
+                    self.reasoning_effort.as_deref(),
                 )
                 .await
             }
@@ -217,6 +230,7 @@ impl LlmClient {
                     &self.model,
                     req,
                     true,
+                    self.reasoning_effort.as_deref(),
                 )
                 .await
             }
@@ -229,6 +243,7 @@ impl LlmClient {
                     &self.model,
                     req,
                     false,
+                    self.reasoning_effort.as_deref(),
                 )
                 .await
             }
@@ -241,6 +256,7 @@ impl LlmClient {
                     &self.model,
                     req,
                     false,
+                    self.reasoning_effort.as_deref(),
                 )
                 .await
             }
@@ -268,7 +284,12 @@ where
                 return Ok(resp);
             }
             Err(err) => {
+                let timed_out = err.is_timeout();
                 last_err = Some(err);
+                // Do not blindly double-wait on a full request timeout
+                if timed_out {
+                    break;
+                }
                 if attempt == 0 {
                     tokio::time::sleep(Duration::from_millis(600)).await;
                 }
@@ -378,13 +399,13 @@ mod tests {
     async fn hetzner_provider_sends_bearer_token_and_falls_back_on_response_format() {
         let server = MockServer::start().await;
 
-        // First call with response_format returns 400; client should gracefully retry without it
+        // First call with reasoning_effort returns 400; client should gracefully retry without it
         Mock::given(method("POST"))
             .and(path("/chat/completions"))
             .and(header("authorization", "Bearer hz-secret"))
             .respond_with(
                 ResponseTemplate::new(400)
-                    .set_body_string(r#"{"error":{"message":"response_format json_object unsupported"}}"#),
+                    .set_body_string(r#"{"error":{"message":"reasoning_effort unsupported"}}"#),
             )
             .up_to_n_times(1)
             .mount(&server)

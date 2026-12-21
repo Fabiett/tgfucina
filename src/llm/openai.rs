@@ -13,6 +13,8 @@ struct OpenAiRequest {
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -60,6 +62,7 @@ struct OpenAiUsage {
     total_tokens: u64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn complete(
     http: &Client,
     provider_name: &str,
@@ -68,6 +71,7 @@ pub async fn complete(
     model: &str,
     req: &LlmRequest,
     is_openrouter: bool,
+    reasoning_effort: Option<&str>,
 ) -> Result<LlmResponse, LlmError> {
     let url = format!("{base_url}/chat/completions");
 
@@ -88,37 +92,51 @@ pub async fn complete(
         });
     }
 
+    // On Hetzner Inference (vLLM open-weight reasoning models like GLM-5.3-Flash),
+    // combining `response_format: json_object` with thinking mode causes prolonged
+    // constrained-decoding CoT loops. Our system prompts enforce JSON strictly and
+    // `extract_json_object` handles plain or fenced JSON reliably.
+    let use_json_response_format = req.json_mode && provider_name != "hetzner";
+
     let mut payload = OpenAiRequest {
         model: model.to_string(),
         messages,
         temperature: req.temperature,
         max_tokens: req.max_output_tokens,
-        response_format: if req.json_mode {
+        response_format: if use_json_response_format {
             Some(ResponseFormat {
                 kind: "json_object".to_string(),
             })
         } else {
             None
         },
+        reasoning_effort: reasoning_effort.map(str::to_string),
     };
 
     let (mut status, mut body) = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
 
-    // Some OpenAI-compatible endpoints / open-weight models reject `response_format: json_object`.
-    // Retry once without `response_format` when HTTP 400 mentions it.
-    if status == 400
-        && payload.response_format.is_some()
-        && body.to_lowercase().contains("response_format")
-    {
-        tracing::warn!(
-            provider = provider_name,
-            model,
-            "Provider rejected response_format=json_object; retrying without response_format"
-        );
-        payload.response_format = None;
-        let retry = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
-        status = retry.0;
-        body = retry.1;
+    // Fallback if a provider rejects `response_format` or `reasoning_effort` with HTTP 400
+    if status == 400 {
+        let lower = body.to_lowercase();
+        let mut adjusted = false;
+        if payload.response_format.is_some() && lower.contains("response_format") {
+            payload.response_format = None;
+            adjusted = true;
+        }
+        if payload.reasoning_effort.is_some() && lower.contains("reasoning_effort") {
+            payload.reasoning_effort = None;
+            adjusted = true;
+        }
+        if adjusted {
+            tracing::warn!(
+                provider = provider_name,
+                model,
+                "Provider rejected optional request field (response_format/reasoning_effort); retrying without it"
+            );
+            let retry = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
+            status = retry.0;
+            body = retry.1;
+        }
     }
 
     if status >= 400 {

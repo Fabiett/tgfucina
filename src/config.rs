@@ -49,6 +49,7 @@ pub struct Config {
     pub llm_model: String,
     pub llm_api_key: SecretString,
     pub llm_base_url: Option<String>,
+    pub llm_reasoning_effort: Option<String>,
     pub dashboard_bind: SocketAddr,
     pub dashboard_public_url: Option<String>,
     pub admin_user_ids: Vec<i64>,
@@ -139,6 +140,20 @@ impl Config {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
 
+        let llm_reasoning_effort = match std::env::var("LLM_REASONING_EFFORT") {
+            Ok(v) => {
+                let t = v.trim().to_lowercase();
+                if t.is_empty() || t == "default" || t == "auto" {
+                    default_reasoning_effort_for_provider(&llm_provider)
+                } else if t == "none" || t == "off" {
+                    None
+                } else {
+                    Some(t)
+                }
+            }
+            Err(_) => default_reasoning_effort_for_provider(&llm_provider),
+        };
+
         let dashboard_bind_str =
             std::env::var("DASHBOARD_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
         let dashboard_bind: SocketAddr = dashboard_bind_str
@@ -192,6 +207,7 @@ impl Config {
             llm_model,
             llm_api_key: SecretString::new(llm_api_key),
             llm_base_url,
+            llm_reasoning_effort,
             dashboard_bind,
             dashboard_public_url,
             admin_user_ids,
@@ -222,6 +238,7 @@ impl Config {
             llm_model: "gemini-2.5-flash".to_string(),
             llm_api_key: SecretString::new("test-key".to_string()),
             llm_base_url: None,
+            llm_reasoning_effort: None,
             dashboard_bind: "127.0.0.1:0".parse().unwrap(),
             dashboard_public_url: None,
             admin_user_ids: vec![],
@@ -251,6 +268,13 @@ pub fn derive_sandbox_db_dir(database_url: &str) -> PathBuf {
     match p.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join("sandboxes"),
         _ => PathBuf::from("./data/sandboxes"),
+    }
+}
+
+pub fn default_reasoning_effort_for_provider(provider: &str) -> Option<String> {
+    match provider.trim().to_lowercase().as_str() {
+        "hetzner" | "hetzner_inference" | "hetzner-inference" => Some("medium".to_string()),
+        _ => None,
     }
 }
 

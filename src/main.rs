@@ -32,7 +32,8 @@ async fn main() -> Result<()> {
         config.llm_base_url.clone(),
         config.http_force_ipv4,
     )
-    .context("Failed to initialize LLM client")?;
+    .context("Failed to initialize LLM client")?
+    .with_reasoning_effort(config.llm_reasoning_effort.clone());
 
     if !llm.has_api_key() {
         tracing::warn!(
@@ -155,7 +156,11 @@ async fn main() -> Result<()> {
                 match upd {
                     Ok(Update::NewMessage(msg)) => {
                         let converted = convert_grammers_message(&msg);
-                        runner.handle_incoming_message(converted, me.id).await;
+                        let runner_clone = runner.clone();
+                        let self_id = me.id;
+                        tokio::spawn(async move {
+                            runner_clone.handle_incoming_message(converted, self_id).await;
+                        });
                     }
                     Ok(_) => {}
                     Err(err) => {
