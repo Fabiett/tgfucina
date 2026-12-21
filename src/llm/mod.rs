@@ -14,6 +14,7 @@ pub enum Provider {
     OpenAi,
     Anthropic,
     OpenRouter,
+    Hetzner,
     OpenAiCompat,
 }
 
@@ -24,6 +25,7 @@ impl Provider {
             "openai" | "gpt" => Some(Self::OpenAi),
             "anthropic" | "claude" => Some(Self::Anthropic),
             "openrouter" => Some(Self::OpenRouter),
+            "hetzner" | "hetzner_inference" | "hetzner-inference" => Some(Self::Hetzner),
             "openai_compat" | "openai-compat" | "compat" | "custom" => Some(Self::OpenAiCompat),
             _ => None,
         }
@@ -35,6 +37,7 @@ impl Provider {
             Self::OpenAi => "openai",
             Self::Anthropic => "anthropic",
             Self::OpenRouter => "openrouter",
+            Self::Hetzner => "hetzner",
             Self::OpenAiCompat => "openai_compat",
         }
     }
@@ -45,6 +48,7 @@ impl Provider {
             Self::OpenAi => "https://api.openai.com/v1",
             Self::Anthropic => "https://api.anthropic.com",
             Self::OpenRouter => "https://openrouter.ai/api/v1",
+            Self::Hetzner => "https://inference.hetzner.com/v1",
             Self::OpenAiCompat => "http://127.0.0.1:11434/v1",
         }
     }
@@ -213,6 +217,18 @@ impl LlmClient {
                 )
                 .await
             }
+            Provider::Hetzner => {
+                openai::complete(
+                    &self.http,
+                    "hetzner",
+                    &self.base_url,
+                    &self.api_key,
+                    &self.model,
+                    req,
+                    false,
+                )
+                .await
+            }
             Provider::OpenAiCompat => {
                 openai::complete(
                     &self.http,
@@ -290,5 +306,74 @@ pub(crate) fn map_http_error(provider: &str, model: &str, status: u16, body: &st
             status,
             message: msg,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn parses_hetzner_provider_and_default_url() {
+        let p = Provider::parse("hetzner").unwrap();
+        assert_eq!(p, Provider::Hetzner);
+        assert_eq!(p.as_str(), "hetzner");
+        assert_eq!(p.default_base_url(), "https://inference.hetzner.com/v1");
+        assert_eq!(Provider::parse("hetzner-inference"), Some(Provider::Hetzner));
+    }
+
+    #[tokio::test]
+    async fn hetzner_provider_sends_bearer_token_and_falls_back_on_response_format() {
+        let server = MockServer::start().await;
+
+        // First call with response_format returns 400; client should gracefully retry without it
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer hz-secret"))
+            .respond_with(
+                ResponseTemplate::new(400)
+                    .set_body_string(r#"{"error":{"message":"response_format json_object unsupported"}}"#),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .and(header("authorization", "Bearer hz-secret"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "{\"ok\":true}" } }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = LlmClient::new(
+            "hetzner",
+            "zai-org/GLM-5.3-Flash".into(),
+            "hz-secret".into(),
+            Some(server.uri()),
+            false,
+        )
+        .unwrap();
+
+        let resp = client
+            .complete(&LlmRequest {
+                system_prompt: "Return JSON".into(),
+                messages: vec![ChatTurn {
+                    role: Role::User,
+                    content: "ping".into(),
+                }],
+                temperature: 0.2,
+                max_output_tokens: 128,
+                json_mode: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.text, "{\"ok\":true}");
+        assert_eq!(resp.total_tokens, 18);
     }
 }

@@ -15,7 +15,7 @@ Runs cleanly on private VPSs with **zero public inbound ports** (outbound MTProt
 ```mermaid
 flowchart LR
     TG["Telegram MTProto DCs"] <-->|Outbound MTProto\ngrammers-client| Core["tgfucina Rust Binary\n(grammers + axum + rquickjs)"]
-    Core -->|Server Key HTTPS\nHTTP_FORCE_IPV4| LLM["LLM Provider\n(Gemini · OpenAI · Anthropic · OpenRouter)"]
+    Core -->|Server Key HTTPS\nHTTP_FORCE_IPV4| LLM["LLM Provider\n(Gemini · OpenAI · Anthropic · OpenRouter · Hetzner)"]
     Core <--> AppDB[("SQLite (WAL)\n/data/tgfucina.db")]
     Core <--> Sess[("MTProto Session\n/data/tgfucina.session\nmode 0600")]
 

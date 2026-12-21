@@ -81,7 +81,7 @@ pub async fn complete(
         });
     }
 
-    let payload = OpenAiRequest {
+    let mut payload = OpenAiRequest {
         model: model.to_string(),
         messages,
         temperature: req.temperature,
@@ -95,23 +95,24 @@ pub async fn complete(
         },
     };
 
-    let resp = send_with_retry(|| {
-        let mut builder = http.post(&url).json(&payload);
-        if !api_key.trim().is_empty() {
-            builder = builder.bearer_auth(api_key);
-        }
-        if is_openrouter {
-            builder = builder.header("X-Title", "tgfucina MTProto Scripting Toolkit");
-        }
-        builder
-    })
-    .await?;
+    let (mut status, mut body) = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
 
-    let status = resp.status().as_u16();
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+    // Some OpenAI-compatible endpoints / open-weight models reject `response_format: json_object`.
+    // Retry once without `response_format` when HTTP 400 mentions it.
+    if status == 400
+        && payload.response_format.is_some()
+        && body.to_lowercase().contains("response_format")
+    {
+        tracing::warn!(
+            provider = provider_name,
+            model,
+            "Provider rejected response_format=json_object; retrying without response_format"
+        );
+        payload.response_format = None;
+        let retry = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
+        status = retry.0;
+        body = retry.1;
+    }
 
     if status >= 400 {
         return Err(map_http_error(provider_name, model, status, &body));
@@ -158,4 +159,31 @@ pub async fn complete(
         completion_tokens,
         total_tokens,
     })
+}
+
+async fn send_chat_request(
+    http: &Client,
+    url: &str,
+    api_key: &str,
+    is_openrouter: bool,
+    payload: &OpenAiRequest,
+) -> Result<(u16, String), LlmError> {
+    let resp = send_with_retry(|| {
+        let mut builder = http.post(url).json(payload);
+        if !api_key.trim().is_empty() {
+            builder = builder.bearer_auth(api_key);
+        }
+        if is_openrouter {
+            builder = builder.header("X-Title", "tgfucina MTProto Scripting Toolkit");
+        }
+        builder
+    })
+    .await?;
+
+    let status = resp.status().as_u16();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+    Ok((status, body))
 }

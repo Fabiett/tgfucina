@@ -116,9 +116,23 @@ impl Config {
             .unwrap_or_else(|| default_model_for_provider(&llm_provider).to_string());
 
         let llm_api_key = std::env::var("LLM_API_KEY")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                if matches!(
+                    llm_provider.as_str(),
+                    "hetzner" | "hetzner_inference" | "hetzner-inference"
+                ) {
+                    std::env::var("HETZNER_INFERENCE_TOKEN")
+                        .ok()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
 
         let llm_base_url = std::env::var("LLM_BASE_URL")
             .ok()
@@ -245,6 +259,7 @@ pub fn default_model_for_provider(provider: &str) -> &'static str {
         "openai" | "gpt" => "gpt-4o-mini",
         "anthropic" | "claude" => "claude-sonnet-4-20250514",
         "openrouter" => "google/gemini-2.5-flash",
+        "hetzner" | "hetzner_inference" | "hetzner-inference" => "zai-org/GLM-5.3-Flash",
         "openai_compat" | "openai-compat" | "compat" | "custom" => "gpt-4o-mini",
         _ => "gemini-2.5-flash",
     }
