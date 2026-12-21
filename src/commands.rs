@@ -19,7 +19,6 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// like `...` or `.gitignore` in groups are never intercepted.
 pub fn is_known_command(text: &str) -> bool {
     let cmd = text
-        .trim()
         .split_whitespace()
         .next()
         .unwrap_or("")
