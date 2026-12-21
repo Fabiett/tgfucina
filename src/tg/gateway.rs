@@ -1,5 +1,5 @@
 use crate::db::Db;
-use crate::format::{brand_bot_message, BOT_REACTION_EMOJI};
+use crate::format::brand_bot_message;
 use crate::tg::auth::user_from_grammers;
 use crate::tg::types::{
     HistoryQuery, ScriptScope, SendOpts, TgChat, TgMessage, TgReactionCount, TgTopic, TgUser,
@@ -7,7 +7,7 @@ use crate::tg::types::{
 };
 use anyhow::{anyhow, bail, Result};
 use async_trait::async_trait;
-use grammers_client::message::InputMessage;
+use grammers_client::message::{InputMessage, InputReactions};
 use grammers_client::peer::Peer;
 use grammers_client::{Client, InvocationError};
 use grammers_session::types::{PeerAuth, PeerId, PeerKind, PeerRef};
@@ -42,8 +42,8 @@ pub trait TgGateway: Send + Sync {
         text: &str,
         opts: SendOpts,
     ) -> Result<()>;
-    /// Reacts strictly with the robot emoji (`🤖`) enforced in Rust so reactions cannot impersonate the owner.
-    async fn react(&self, scope: &ScriptScope, msg_id: i32) -> Result<()>;
+    /// Reacts to a message with any Telegram reaction emoji (or `custom:<document_id>`).
+    async fn react(&self, scope: &ScriptScope, msg_id: i32, emoji: &str) -> Result<()>;
     async fn send_saved_message(&self, text: &str) -> Result<i32>;
     async fn edit_saved_message(&self, msg_id: i32, text: &str) -> Result<()>;
 }
@@ -558,11 +558,20 @@ impl TgGateway for GrammersGateway {
         Ok(())
     }
 
-    async fn react(&self, scope: &ScriptScope, msg_id: i32) -> Result<()> {
+    async fn react(&self, scope: &ScriptScope, msg_id: i32, emoji: &str) -> Result<()> {
         self.write_limiter.check_and_record().await?;
         let peer_ref = self.resolve_peer_ref(scope.chat_id).await?;
+        let reaction = if let Some(raw_id) = emoji.strip_prefix("custom:") {
+            let doc_id: i64 = raw_id
+                .trim()
+                .parse()
+                .map_err(|_| anyhow!("Invalid custom emoji document_id in '{emoji}'"))?;
+            InputReactions::custom_emoji(doc_id)
+        } else {
+            InputReactions::emoticon(emoji.to_string())
+        };
         self.client
-            .send_reactions(peer_ref, msg_id, BOT_REACTION_EMOJI)
+            .send_reactions(peer_ref, msg_id, reaction)
             .await
             .map_err(|e| Self::map_invocation_err("send_reactions", e))?;
         Ok(())
@@ -1126,14 +1135,14 @@ impl TgGateway for MockTgGateway {
         Ok(())
     }
 
-    async fn react(&self, scope: &ScriptScope, msg_id: i32) -> Result<()> {
+    async fn react(&self, scope: &ScriptScope, msg_id: i32, emoji: &str) -> Result<()> {
         let mut guard = self.state.lock().await;
         guard.sent_actions.push(RecordedMockAction {
             kind: "react".into(),
             chat_id: scope.chat_id,
             thread_id: scope.thread_id,
             msg_id: Some(msg_id),
-            payload: BOT_REACTION_EMOJI.to_string(),
+            payload: emoji.to_string(),
         });
         Ok(())
     }

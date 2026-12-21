@@ -32,7 +32,7 @@ Reply with ONLY a valid JSON object matching this exact schema (no markdown fenc
   "schedule_or_filter": "Human-readable schedule (e.g. 'Every Monday 09:00 UTC') or trigger filter (e.g. 'Messages starting with !score') or 'Manual run'",
   "reads": "What chat/topic messages it reads (or 'None')",
   "storage": "None, KV store, or isolated per-script SQLite DB (describe tables briefly)",
-  "actions": "What stamped bot messages (prefixed with ⚒️ tgfucina) or 🤖 reactions it sends",
+  "actions": "What stamped bot messages (prefixed with ⚒️ tgfucina) or emoji reactions it sends",
   "ai_cost": "None (pure deterministic JS) — or explain explicit runtime llm.complete() usage if genuinely required",
   "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"]
 }
@@ -40,7 +40,7 @@ Reply with ONLY a valid JSON object matching this exact schema (no markdown fenc
 STRICT SAFETY, NON-RETROACTIVE & NON-IMPERSONATION RULES:
 1. NON-RETROACTIVE BY DEFAULT: Scripts MUST operate ONLY on new messages arriving after activation (or future scheduled windows using `sinceUnix: ctx.activated_at_unix`), NEVER backfilling or scanning historical messages sent before activation — UNLESS the user explicitly asks to backfill/scan past history.
 2. NEVER propose deleting messages — `delete_message` does NOT exist and is permanently forbidden.
-3. NEVER propose editing the user's human messages or acting stealthily on the user's behalf. Every outgoing message is automatically stamped with `⚒️ tgfucina · <script>`, and `tg.react(msgId)` ALWAYS reacts strictly with the robot emoji `🤖`.
+3. NEVER propose editing the user's human messages or acting stealthily on the user's behalf. Every outgoing message is automatically stamped with `⚒️ tgfucina · <script>`. Reactions can use any valid Telegram emoji via `tg.react(msgId, emoji)` (defaulting to `🤖` if omitted).
 4. Request ONLY the minimum capabilities needed. Prefer pure deterministic JS over `llm_call` unless AI summarization/classification is truly required.
 5. Prefer `db_storage` (isolated per-sandbox SQLite DB) whenever the script tracks structured data, scores, history, or multi-field state; use `kv_storage` for tiny single-key values.
 "#;
@@ -76,7 +76,7 @@ SANDBOX RUNTIME API (all host calls are async and already locked to the script's
   - `await tg.searchMessages(query, limit?)` -> array of message objects (requires `read_history`)
   - `await tg.sendMessage(htmlText, { parseMode?: "html"|"plain", replyTo?: msgId, silent?: bool })` -> `{ messageId, simulated }` (requires `send_message`; host automatically stamps `⚒️ tgfucina · <script>` prefix)
   - `await tg.editMessage(msgId, htmlText, { parseMode?: "html"|"plain" })` -> `{ ok, simulated }` (requires `send_message`; ONLY allowed on messages previously sent by this script)
-  - `await tg.react(msgId)` -> `{ ok, emoji: "🤖", simulated }` (requires `react`; ALWAYS reacts with 🤖 enforced by host)
+  - `await tg.react(msgId, emoji?)` -> `{ ok, emoji, simulated }` (requires `react`; accepts any Telegram reaction emoji such as `"🔥"`, `"🏆"`, `"👍"`, `"🤖"`, or `"custom:<document_id>"`; defaults to `"🤖"` if omitted)
 - `db` (isolated per-script SQLite database; requires `db_storage`; do NOT use ATTACH/PRAGMA/VACUUM):
   - `await db.exec(sql, params?)` -> `{ changes, lastInsertRowid }`
   - `await db.query(sql, params?)` -> array of row objects (max 500 rows)

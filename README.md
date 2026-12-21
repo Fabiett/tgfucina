@@ -48,7 +48,7 @@ flowchart LR
   - **Strict non-impersonation & safety invariants** enforced in Rust:
     - **No message deletion**: `delete_message` is permanently forbidden.
     - **Recognizable bot messages**: Every outgoing message is automatically stamped in Rust with `⚒️ tgfucina` (or `⚒️ tgfucina · <script>`).
-    - **Bot-only reactions**: `tg.react(msgId)` strictly reacts with **`🤖`**.
+    - **Flexible reactions**: `tg.react(msgId, emoji?)` supports any Telegram reaction emoji (or `custom:<document_id>`, defaulting to `🤖` if omitted).
     - **No editing human messages**: `tg.editMessage` only permits editing messages previously sent by `tgfucina`.
     - **Rust-enforced scope lock**: JS cannot pass arbitrary `chat_id`s.
 
@@ -84,7 +84,7 @@ Scripts define top-level async entrypoints (`run(ctx)`, `onMessage(ctx)`, and/or
 - `tg.getMessage(msgId)` / `tg.searchMessages(query, limit?)` *(requires `read_history`)*
 - `tg.sendMessage(htmlText, { parseMode?, replyTo?, silent? })` *(requires `send_message`; auto-stamped `⚒️ tgfucina · <script>`)*
 - `tg.editMessage(msgId, htmlText, { parseMode? })` *(requires `send_message`; restricted to bot-sent messages only)*
-- `tg.react(msgId)` *(requires `react`; strictly reacts with `🤖`)*
+- `tg.react(msgId, emoji?)` *(requires `react`; supports any Telegram reaction emoji or `custom:<document_id>`, defaults to `🤖`)*
 - `db.exec(sql, params?)` / `db.query(sql, params?)` / `db.queryOne(sql, params?)` *(requires `db_storage`; isolated per-script SQLite DB)*
 - `kv.get(key)` / `kv.set(key, val)` / `kv.delete(key)` / `kv.list(prefix?)` / `kv.incr(key, delta?)` *(requires `kv_storage`)*
 - `llm.complete(prompt, { systemPrompt?, maxTokens?, temperature?, jsonMode? })` *(requires `llm_call`; daily capped & explicitly logged)*

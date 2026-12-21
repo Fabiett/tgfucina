@@ -1,5 +1,5 @@
-/// Fixed emoji used for all bot reactions so reactions are never mistaken for human ones.
-pub const BOT_REACTION_EMOJI: &str = "🤖";
+/// Default emoji used when a script calls `tg.react(msgId)` without specifying an emoji.
+pub const DEFAULT_REACTION_EMOJI: &str = "🤖";
 
 /// Brands every outgoing message from `tgfucina` in Rust so it is always visually
 /// distinguishable from the owner's own human messages (and impossible for JS/LLM to omit).

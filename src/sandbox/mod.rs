@@ -2,7 +2,7 @@ pub mod capabilities;
 pub mod db;
 
 use crate::db::{Db, NewLlmUsage, ScriptRow};
-use crate::format::{truncate_chars, BOT_REACTION_EMOJI};
+use crate::format::{truncate_chars, DEFAULT_REACTION_EMOJI};
 use crate::llm::{ChatTurn, LlmClient, LlmRequest, Role};
 use crate::sandbox::capabilities::{parse_capabilities, Capability};
 use crate::sandbox::db::SandboxDb;
@@ -190,7 +190,7 @@ globalThis.tg = Object.freeze({
   searchMessages: async (query, limit) => __unwrap(await __host_tg_search_messages(String(query || ""), Number(limit || 50))),
   sendMessage: async (text, opts) => __unwrap(await __host_tg_send_message(String(text ?? ""), JSON.stringify(opts || {}))),
   editMessage: async (msgId, text, opts) => __unwrap(await __host_tg_edit_message(Number(msgId), String(text ?? ""), JSON.stringify(opts || {}))),
-  react: async (msgId) => __unwrap(await __host_tg_react(Number(msgId))),
+  react: async (msgId, emoji) => __unwrap(await __host_tg_react(Number(msgId), emoji === undefined || emoji === null ? "" : String(emoji))),
 });
 
 globalThis.kv = Object.freeze({
@@ -754,12 +754,12 @@ fn register_host_functions<'js>(
         globals.set("__host_tg_edit_message", f)?;
     }
 
-    // __host_tg_react(msg_id) — Rust enforces 🤖 reaction exclusively
+    // __host_tg_react(msg_id, emoji) — supports any Telegram reaction emoji (defaults to 🤖 if omitted)
     {
         let s = shared.clone();
         let f = Function::new(
             ctx.clone(),
-            Async(move |msg_id: f64| {
+            Async(move |msg_id: f64, emoji_raw: String| {
                 let s = s.clone();
                 async move {
                     if let Err(e) = s.require_cap(Capability::React) {
@@ -769,31 +769,40 @@ fn register_host_functions<'js>(
                         return host_err(e);
                     }
                     let id = msg_id as i32;
+                    let trimmed = emoji_raw.trim();
+                    let emoji = if trimmed.is_empty() {
+                        DEFAULT_REACTION_EMOJI.to_string()
+                    } else if trimmed.len() > 64 {
+                        return host_err("Reaction emoji string is too long (max 64 bytes)");
+                    } else {
+                        trimmed.to_string()
+                    };
                     if s.dry_run {
-                        s.append_log(
-                            "dry-run",
-                            &format!("Would react {BOT_REACTION_EMOJI} on #{id}"),
-                        )
-                        .await;
+                        s.append_log("dry-run", &format!("Would react {emoji} on #{id}"))
+                            .await;
                         s.push_action(RecordedAction {
                             action: "react".into(),
                             simulated: true,
-                            summary: format!("React {BOT_REACTION_EMOJI} on #{id}"),
-                            details: serde_json::json!({ "msg_id": id, "emoji": BOT_REACTION_EMOJI }),
+                            summary: format!("React {emoji} on #{id}"),
+                            details: serde_json::json!({ "msg_id": id, "emoji": emoji }),
                         })
                         .await;
-                        return host_ok(serde_json::json!({ "ok": true, "emoji": BOT_REACTION_EMOJI, "simulated": true }));
+                        return host_ok(
+                            serde_json::json!({ "ok": true, "emoji": emoji, "simulated": true }),
+                        );
                     }
-                    match s.tg.react(&s.scope, id).await {
+                    match s.tg.react(&s.scope, id, &emoji).await {
                         Ok(()) => {
                             s.push_action(RecordedAction {
                                 action: "react".into(),
                                 simulated: false,
-                                summary: format!("Reacted {BOT_REACTION_EMOJI} on #{id}"),
-                                details: serde_json::json!({ "msg_id": id, "emoji": BOT_REACTION_EMOJI }),
+                                summary: format!("Reacted {emoji} on #{id}"),
+                                details: serde_json::json!({ "msg_id": id, "emoji": emoji }),
                             })
                             .await;
-                            host_ok(serde_json::json!({ "ok": true, "emoji": BOT_REACTION_EMOJI, "simulated": false }))
+                            host_ok(
+                                serde_json::json!({ "ok": true, "emoji": emoji, "simulated": false }),
+                            )
                         }
                         Err(e) => host_err(e),
                     }
@@ -1440,20 +1449,20 @@ mod tests {
             .unwrap_or("")
             .contains("PermissionDenied"));
 
-        // Script attempting tg.react always reacts with 🤖 and tg.deleteMessage does not exist
+        // Script attempting tg.react supports any emoji (defaulting to 🤖 when omitted) and tg.deleteMessage does not exist
         let react_script = db
             .create_script(&NewScript {
-                name: "robot-react".into(),
-                description: "reacts with robot emoji".into(),
+                name: "flexible-react".into(),
+                description: "reacts with default and custom emojis".into(),
                 prompt: "react".into(),
-                code: "async function run(ctx) { if (typeof tg.deleteMessage !== 'undefined') throw new Error('deleteMessage must not exist'); await tg.react(10); }".into(),
+                code: "async function run(ctx) { if (typeof tg.deleteMessage !== 'undefined') throw new Error('deleteMessage must not exist'); await tg.react(10); await tg.react(10, '🔥'); }".into(),
                 chat_id: -100500,
                 thread_id: Some(77),
                 trigger_kind: "one_shot".into(),
                 cron_expr: None,
                 match_regex: None,
                 capabilities: vec!["react".into()],
-                max_writes_per_run: 1,
+                max_writes_per_run: 2,
             })
             .await
             .unwrap();
@@ -1471,9 +1480,11 @@ mod tests {
         assert!(react_res.ok, "react_res failed: {:?}", react_res.error);
         {
             let mut st = tg.state.lock().await;
-            assert_eq!(st.sent_actions.len(), 1);
+            assert_eq!(st.sent_actions.len(), 2);
             assert_eq!(st.sent_actions[0].kind, "react");
             assert_eq!(st.sent_actions[0].payload, "🤖");
+            assert_eq!(st.sent_actions[1].kind, "react");
+            assert_eq!(st.sent_actions[1].payload, "🔥");
             st.sent_actions.clear();
         }
 
