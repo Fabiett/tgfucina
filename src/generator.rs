@@ -186,6 +186,42 @@ pub struct SelfCheckResult {
     pub trace_id: Option<i64>,
 }
 
+const ASK_SYSTEM_PROMPT: &str = r#"You are tgfucina's read-only assistant answering the user's questions about their Telegram scripts — such as where/when a script is able to run, what it does, its capabilities, its SQLite/KV data, why it did or didn't trigger, or how it interacts with messages.
+
+Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
+{
+  "reasoning": "Brief step-by-step analysis checking the script metadata, scope lock, status, triggers, capabilities, code, and host rules.",
+  "answer": "Clear, concise, accurate natural-language reply in the SAME language the user asked in. Plain text only (no raw HTML tags; short bullet points or inline backticks are fine)."
+}
+
+HOST RUNTIME RULES (enforced in Rust — scripts cannot bypass these):
+1. Scope lock: Every script is strictly locked to its configured `chat_id` and `thread_id`.
+   - If `thread_id > 0`: the script can ONLY trigger on and access that specific Forum Topic inside that chat.
+   - If `thread_id == 0`: locked to the General topic / non-forum chat of that `chat_id`.
+   - If `thread_id` is null: can run across all topics of that single `chat_id`, and NEVER in any other chat.
+2. Status: Only scripts with `status = "active"` run automatically on live messages or cron schedules. Scripts in `draft`, `paused`, or `errored` do NOT run live until activated with `.approve <id>`.
+3. Forwarded messages: The host runtime ignores ALL forwarded messages (`is_forwarded = true`) — neither commands nor `onMessage` scripts ever trigger on them.
+4. Non-retroactive by default: Scripts act only on new messages arriving after activation (`ctx.activated_at_unix`) unless explicitly written to backfill.
+5. Safety & branding: `delete_message` does not exist; outgoing bot messages are always stamped `⚒️ tgfucina`; `tg.editMessage` only edits messages previously sent by `tgfucina`; `tg.react(msgId, emoji)` supports any Telegram reaction emoji (defaulting to 🤖).
+6. Read-only mode: You are answering a question only — never claim you modified, approved, paused, or ran any script. If a change is needed, briefly mention the relevant command (e.g. `.approve <id>`, `.revise <id> <changes>`, `.check <id>`).
+7. Ground every detail strictly in the provided script metadata, code, DB state, and runs. Never invent behavior not present in the code."#;
+
+#[derive(Debug, Clone, Deserialize)]
+struct AskSpec {
+    #[serde(default)]
+    reasoning: Option<String>,
+    answer: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AskResult {
+    pub question: String,
+    pub focused_script_ids: Vec<i64>,
+    pub answer: String,
+    pub reasoning: String,
+    pub trace_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NaturalProposalSpec {
     #[serde(default)]
@@ -1959,6 +1995,257 @@ async fn summarize_sandbox_state(
     sections.join("\n\n")
 }
 
+// ── Phase 5: Read-Only Natural-Language Questioning Mode (.ask / .q) ─────
+
+/// Answers natural-language questions about one or all scripts using grounded
+/// metadata (resolved chat/topic scope, status, triggers, capabilities, JS code,
+/// SandboxDB/KV state, recent runs, pending fixes) without mutating any state.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_about_scripts(
+    db: &Db,
+    llm: &LlmClient,
+    script_id: Option<i64>,
+    current_chat_id: Option<i64>,
+    current_thread_id: Option<i64>,
+    question: &str,
+    replied_msg: Option<&TgMessage>,
+    limits: &SandboxLimits,
+) -> Result<AskResult> {
+    let q = question.trim();
+    if q.is_empty() {
+        bail!("Question must not be empty");
+    }
+
+    let all_scripts = db.list_scripts().await?;
+
+    let focused_scripts: Vec<ScriptRow> = if let Some(id) = script_id {
+        let s = db
+            .get_script(id)
+            .await?
+            .with_context(|| format!("Script #{id} not found"))?;
+        vec![s]
+    } else if let Some(cid) = current_chat_id {
+        let exact: Vec<ScriptRow> = all_scripts
+            .iter()
+            .filter(|s| s.chat_id == cid && s.thread_id == current_thread_id)
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            exact.into_iter().take(3).collect()
+        } else {
+            let chat_wide: Vec<ScriptRow> = all_scripts
+                .iter()
+                .filter(|s| s.chat_id == cid && s.thread_id.is_none())
+                .cloned()
+                .collect();
+            if !chat_wide.is_empty() {
+                chat_wide.into_iter().take(3).collect()
+            } else if all_scripts.len() <= 2 {
+                all_scripts.clone()
+            } else {
+                Vec::new()
+            }
+        }
+    } else if all_scripts.len() <= 2 {
+        all_scripts.clone()
+    } else {
+        Vec::new()
+    };
+
+    let focused_script_ids: Vec<i64> = focused_scripts.iter().map(|s| s.id).collect();
+
+    // Compact catalog of all scripts with resolved chat/topic names
+    let mut catalog_lines = Vec::new();
+    for s in all_scripts.iter().take(25) {
+        let scope_str = format_scope_one_line(db, s.chat_id, s.thread_id).await;
+        catalog_lines.push(format!(
+            "- #{} '{}' (v{}, status={}, trigger={}, cron={:?}, regex={:?}, caps={}, scope={}): {}",
+            s.id,
+            s.name,
+            s.version,
+            s.status,
+            s.trigger_kind,
+            s.cron_expr,
+            s.match_regex,
+            s.capabilities_json,
+            scope_str,
+            truncate_chars(&s.description, 160),
+        ));
+    }
+    let catalog_block = if catalog_lines.is_empty() {
+        "(No scripts exist yet.)".to_string()
+    } else {
+        catalog_lines.join("\n")
+    };
+
+    let pending_fixes = db.list_fix_proposals(20).await.unwrap_or_default();
+
+    // Detailed inspection for focused script(s)
+    let mut detail_blocks = Vec::new();
+    for s in &focused_scripts {
+        let scope_ctx = format_scope_context(db, s.chat_id, s.thread_id)
+            .await
+            .unwrap_or_else(|_| format!("chat_id={}, thread_id={:?}", s.chat_id, s.thread_id));
+        let state = summarize_sandbox_state(db, s, limits).await;
+        let script_fixes: Vec<String> = pending_fixes
+            .iter()
+            .filter(|f| f.script_id == s.id && f.status == "pending")
+            .map(|f| format!("- Pending Fix #F{}: {}", f.id, truncate_chars(&f.fix_summary, 160)))
+            .collect();
+        let fixes_block = if script_fixes.is_empty() {
+            "None".to_string()
+        } else {
+            script_fixes.join("\n")
+        };
+
+        detail_blocks.push(format!(
+            "=== Script #{id} '{name}' (v{ver}) ===\n\
+            Status: {status} (consecutive_errors={errs}, last_run_at={last_run:?}, next_run_at={next_run:?}, created_at={created})\n\
+            {scope_ctx}\n\
+            Trigger: {trig} | cron_expr: {cron:?} | match_regex: {regex:?} | max_writes_per_run: {max_w}\n\
+            Capabilities: {caps}\n\
+            Pending fixes:\n{fixes}\n\
+            Original prompt:\n{prompt}\n\
+            JavaScript code:\n```js\n{code}\n```\n\
+            Runtime state:\n{state}",
+            id = s.id,
+            name = s.name,
+            ver = s.version,
+            status = s.status,
+            errs = s.consecutive_errors,
+            last_run = s.last_run_at,
+            next_run = s.next_run_at,
+            created = s.created_at,
+            scope_ctx = scope_ctx,
+            trig = s.trigger_kind,
+            cron = s.cron_expr,
+            regex = s.match_regex,
+            max_w = s.max_writes_per_run,
+            caps = s.capabilities_json,
+            fixes = fixes_block,
+            prompt = truncate_chars(&s.prompt, 800),
+            code = truncate_chars(&s.code, 6000),
+            state = state,
+        ));
+    }
+
+    let current_ctx_block = match current_chat_id {
+        Some(cid) => {
+            let s = format_scope_context(db, cid, current_thread_id)
+                .await
+                .unwrap_or_else(|_| format!("chat_id={cid}, thread_id={current_thread_id:?}"));
+            format!("User asked from:\n{s}\n\n")
+        }
+        None => String::new(),
+    };
+
+    let reply_block = format_reply_context(replied_msg);
+    let details_section = if detail_blocks.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nDetailed Script Inspection:\n{}", detail_blocks.join("\n\n"))
+    };
+
+    let user_prompt = format!(
+        "{current_ctx_block}All Scripts Catalog:\n{catalog_block}{details_section}{reply_block}\n\nUser Question:\n{q}"
+    );
+
+    let req = LlmRequest {
+        system_prompt: ASK_SYSTEM_PROMPT.to_string(),
+        messages: vec![ChatTurn {
+            role: Role::User,
+            content: user_prompt,
+        }],
+        temperature: 0.2,
+        max_output_tokens: 2048,
+        json_mode: true,
+    };
+
+    let started = Instant::now();
+    let resp = complete_and_record_llm(
+        db,
+        llm,
+        "script_ask",
+        focused_script_ids.first().copied(),
+        &req,
+    )
+    .await?;
+    let elapsed_ms = started.elapsed().as_millis() as i64;
+
+    let cleaned = extract_json_object(&resp.text);
+    let (answer, cot) = match serde_json::from_str::<AskSpec>(cleaned) {
+        Ok(spec) => (
+            spec.answer.trim().to_string(),
+            combine_cot(resp.reasoning.as_deref(), spec.reasoning.as_deref()),
+        ),
+        Err(_) => (
+            resp.text.trim().to_string(),
+            resp.reasoning.clone().unwrap_or_default(),
+        ),
+    };
+
+    if answer.is_empty() {
+        bail!("LLM returned an empty answer");
+    }
+
+    let (entity_kind, entity_id) = if focused_script_ids.len() == 1 {
+        ("script", Some(focused_script_ids[0]))
+    } else {
+        ("ask", focused_script_ids.first().copied())
+    };
+
+    let trace_id = db
+        .record_build_trace(&NewBuildTrace {
+            entity_kind: entity_kind.into(),
+            entity_id,
+            stage: "ask".into(),
+            status: "ok".into(),
+            provider: Some(llm.provider_name().into()),
+            model: Some(llm.model_name().into()),
+            duration_ms: elapsed_ms,
+            tokens: resp.total_tokens as i64,
+            reasoning_text: cot.clone(),
+            log_text: format!(
+                "Q: {}\nFocused scripts: {:?}\nA: {}",
+                truncate_chars(q, 240),
+                focused_script_ids,
+                truncate_chars(&answer, 500)
+            ),
+        })
+        .await
+        .ok();
+
+    Ok(AskResult {
+        question: q.to_string(),
+        focused_script_ids,
+        answer,
+        reasoning: cot,
+        trace_id,
+    })
+}
+
+async fn format_scope_one_line(db: &Db, chat_id: i64, thread_id: Option<i64>) -> String {
+    let chat_label = db
+        .get_chat(chat_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|c| format!("{} [{}] ({chat_id})", c.title, c.chat_type))
+        .unwrap_or_else(|| format!("chat {chat_id}"));
+    let topic_label = match thread_id {
+        Some(tid) if tid > 0 => db
+            .get_topic(chat_id, tid)
+            .await
+            .ok()
+            .flatten()
+            .map(|t| format!("topic '{}' (#{tid})", t.title))
+            .unwrap_or_else(|| format!("topic #{tid}")),
+        Some(_) => "General topic (#0)".to_string(),
+        None => "all topics in chat".to_string(),
+    };
+    format!("{chat_label} / {topic_label}")
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 async fn format_scope_context(db: &Db, chat_id: i64, thread_id: Option<i64>) -> Result<String> {
@@ -2499,5 +2786,82 @@ mod tests {
 
         let traces = db.list_build_traces(Some("script"), Some(s.id), 10).await.unwrap();
         assert!(traces.iter().any(|t| t.stage == "self_check"));
+    }
+
+    #[tokio::test]
+    async fn ask_about_scripts_answers_scope_and_records_trace() {
+        let server = MockServer::start().await;
+
+        let ask_payload = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "reasoning": "Checked script #1 chat_id=-100500, thread_id=16, status=active.",
+                    "content": serde_json::json!({
+                        "reasoning": "Verified Rust scope lock and active status.",
+                        "answer": "Script #1 (countryle-tracker) is active and locked strictly to topic 'Games' (#16) inside 'My Group' (-100500). It cannot run in any other chat or topic, and ignores forwarded messages."
+                    }).to_string()
+                }
+            }],
+            "usage": { "prompt_tokens": 70, "completion_tokens": 45, "total_tokens": 115 }
+        });
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ask_payload))
+            .mount(&server)
+            .await;
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.upsert_chat(-100500, None, "supergroup", "My Group", None, true)
+            .await
+            .unwrap();
+        db.upsert_topic(-100500, 16, "Games").await.unwrap();
+
+        let s = db
+            .create_script(&NewScript {
+                name: "countryle-tracker".into(),
+                description: "Tracks Countryle scores".into(),
+                prompt: "Track #countryle scores".into(),
+                code: "async function onMessage(ctx) { await tg.react(ctx.message.id, '🔥'); }".into(),
+                chat_id: -100500,
+                thread_id: Some(16),
+                trigger_kind: "on_message".into(),
+                cron_expr: None,
+                match_regex: None,
+                capabilities: vec!["react".into()],
+                max_writes_per_run: 2,
+            })
+            .await
+            .unwrap();
+        let _ = db.approve_script(s.id, None).await.unwrap();
+
+        let llm = LlmClient::new(
+            "openai",
+            "gpt-4o-mini".into(),
+            "sk-test".into(),
+            Some(server.uri()),
+            false,
+        )
+        .unwrap();
+
+        let res = ask_about_scripts(
+            &db,
+            &llm,
+            None,
+            Some(-100500),
+            Some(16),
+            "Where is this script able to run?",
+            None,
+            &test_limits(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.focused_script_ids, vec![s.id]);
+        assert!(res.answer.contains("Games"));
+        assert!(res.reasoning.contains("thread_id=16"));
+        assert!(res.trace_id.is_some());
+        let traces = db.list_build_traces(Some("script"), Some(s.id), 10).await.unwrap();
+        assert!(traces.iter().any(|t| t.stage == "ask"));
     }
 }

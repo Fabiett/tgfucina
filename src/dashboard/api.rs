@@ -2,7 +2,7 @@ use super::DashboardState;
 use crate::db::ScriptUpdate;
 use crate::format::is_branded_bot_message;
 use crate::generator::{
-    accept_and_apply_fix_proposal, create_script_proposal, generate_new_script,
+    accept_and_apply_fix_proposal, ask_about_scripts, create_script_proposal, generate_new_script,
     implement_proposal, normalize_and_validate_cron, revise_existing_script,
     self_check_script_on_message, steer_fix_proposal, steer_script_proposal,
 };
@@ -882,6 +882,51 @@ pub async fn check_script(
         &script,
         &target_msg,
         body.expected_note.as_deref(),
+        &limits,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AskBody {
+    #[serde(default)]
+    pub script_id: Option<i64>,
+    #[serde(default)]
+    pub chat_id: Option<i64>,
+    #[serde(default)]
+    pub thread_id: Option<i64>,
+    pub question: String,
+}
+
+pub async fn ask_scripts(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<AskBody>,
+) -> impl IntoResponse {
+    if body.question.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Question must not be empty" })),
+        );
+    }
+
+    let limits = state
+        .runner
+        .sandbox_limits(state.runner.config.script_job_timeout_secs);
+    match ask_about_scripts(
+        &state.runner.db,
+        &state.runner.llm,
+        body.script_id,
+        body.chat_id,
+        body.thread_id,
+        &body.question,
+        None,
         &limits,
     )
     .await

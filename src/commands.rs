@@ -1,9 +1,9 @@
 use crate::db::{BuildTraceRow, FixProposalRow, ProposalRow, ScriptRow};
 use crate::format::{escape_html, is_branded_bot_message, truncate_chars};
 use crate::generator::{
-    accept_and_apply_fix_proposal, create_script_proposal, implement_proposal,
+    accept_and_apply_fix_proposal, ask_about_scripts, create_script_proposal, implement_proposal,
     revise_existing_script, self_check_script_on_message, steer_fix_proposal,
-    steer_script_proposal, SelfCheckResult,
+    steer_script_proposal, AskResult, SelfCheckResult,
 };
 use crate::harness::HarnessReport;
 use crate::runner::Runner;
@@ -45,6 +45,8 @@ pub fn is_known_command(text: &str) -> bool {
             | ".dryrun"
             | ".run"
             | ".check"
+            | ".ask"
+            | ".q"
             | ".approve"
             | ".pause"
             | ".resume"
@@ -387,6 +389,24 @@ pub async fn handle_command(
                 Err(err) => progress.finish_error(runner, &err).await,
             }
         }
+        ".ask" | ".q" => {
+            if args.is_empty() {
+                bail!("Usage: .ask [script_id] <question> (e.g. .ask 1 where can this script run?)");
+            }
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Thinking...</b> <i>(inspecting scripts &amp; answering)</i>",
+            )
+            .await;
+            match handle_ask(runner, msg, self_user_id, args, replied_msg).await {
+                Ok(reply) => {
+                    progress.finish(runner, &reply).await?;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
+        }
         ".approve" => {
             let reply = handle_approve(runner, msg, args).await?;
             send_context_reply(runner, msg, self_user_id, &reply).await?;
@@ -488,6 +508,7 @@ fn render_help(runner: &Arc<Runner>) -> String {
         • <code>.new &lt;idea&gt;</code> — Propose a script in plain language (auto-targets current chat/topic &amp; reads replied-to message)\n\
         • <code>.steer [id] &lt;changes&gt;</code> · <code>.ok [id]</code> · <code>.no [id]</code> — Refine, build+test, or cancel a proposal\n\
         • <code>.approve [id]</code> · <code>.dryrun &lt;id&gt;</code> · <code>.run &lt;id&gt;</code> · <code>.check [id] [expected]</code> — Activate, test, or self-check a replied-to message\n\
+        • <code>.ask [id] &lt;question&gt;</code> (or <code>.q</code>) — Ask natural-language questions about scripts (scope, triggers, code, DB)\n\
         • <code>.fix [id]</code> · <code>.steerfix [id] &lt;hint&gt;</code> · <code>.dismiss [id]</code> — Handle runtime error fixes (versioned)\n\
         • <code>.revise &lt;id&gt; &lt;changes&gt;</code> · <code>.versions &lt;id&gt;</code> · <code>.rollback &lt;id&gt; &lt;ver&gt;</code>\n\
         • <code>.scripts</code> · <code>.show &lt;id&gt;</code> · <code>.pause &lt;id&gt;</code> · <code>.delete &lt;id&gt;</code>\n\
@@ -1240,6 +1261,72 @@ pub fn format_self_check_card(res: &SelfCheckResult) -> String {
         "\n<blockquote expandable>{}</blockquote>",
         details.join("\n")
     ));
+    out
+}
+
+async fn handle_ask(
+    runner: &Arc<Runner>,
+    msg: &TgMessage,
+    self_user_id: i64,
+    args: &str,
+    replied_msg: Option<&TgMessage>,
+) -> Result<String> {
+    let (explicit_id, question) = split_optional_id_and_text(args);
+    if question.trim().is_empty() {
+        bail!("Usage: .ask [script_id] <question>");
+    }
+
+    let is_saved = msg.chat_id == self_user_id;
+    let current_chat_id = if is_saved { None } else { Some(msg.chat_id) };
+    let current_thread_id = if is_saved {
+        None
+    } else if msg.thread_id > 0 {
+        Some(msg.thread_id)
+    } else {
+        None
+    };
+
+    let ctx_msg = replied_msg.filter(|m| !is_branded_bot_message(&m.text));
+    let limits = runner.sandbox_limits(runner.config.script_job_timeout_secs);
+    let res = ask_about_scripts(
+        &runner.db,
+        &runner.llm,
+        explicit_id,
+        current_chat_id,
+        current_thread_id,
+        question,
+        ctx_msg,
+        &limits,
+    )
+    .await?;
+
+    Ok(format_ask_reply(&res))
+}
+
+pub fn format_ask_reply(res: &AskResult) -> String {
+    let scope_badge = if res.focused_script_ids.is_empty() {
+        String::new()
+    } else {
+        let ids = res
+            .focused_script_ids
+            .iter()
+            .map(|id| format!("#{id}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" <i>({ids})</i>")
+    };
+
+    let mut out = format!(
+        "💬 <b>Answer</b>{scope_badge}\n{}",
+        escape_html(&res.answer)
+    );
+
+    if !res.reasoning.trim().is_empty() {
+        out.push_str(&format!(
+            "\n<blockquote expandable><b>🧠 Reasoning:</b>\n{}</blockquote>",
+            escape_html(&truncate_chars(res.reasoning.trim(), 700))
+        ));
+    }
     out
 }
 

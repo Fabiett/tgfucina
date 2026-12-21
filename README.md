@@ -70,6 +70,7 @@ Owner dot-commands work in **any group, forum topic, or Saved Messages** (non-ow
 | `.revise <id> <changes>` | Revise a script via LLM + self-test harness (bumps version to `draft`) |
 | `.dryrun <id>` / `.run <id>` | Dry-run safely (simulated writes, isolated DB) or run live |
 | `.check [id] [expected]` | Reply to any message to replay & self-check Expected vs Actual behavior (auto-proposes `.fix` on mismatch) |
+| `.ask [id] <question>` (`.q`) | Ask natural-language questions about one or all scripts (scope, triggers, code, DB state — strictly read-only) |
 | `.show <id>` / `.scripts` / `.pause <id>` / `.delete <id>` | Inspect, list, pause, or delete scripts |
 | `.chats [filter]` / `.topics [chat_id]` | Sync & list dialogs and Forum Topics |
 | `.logs <id>` / `.status` / `.errors` / `.restart` | Execution logs, health & graceful restart |
