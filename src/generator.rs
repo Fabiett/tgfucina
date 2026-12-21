@@ -6,7 +6,10 @@ use crate::format::{escape_html, truncate_chars};
 use crate::harness::{run_self_test_harness, HarnessReport};
 use crate::llm::{ChatTurn, LlmClient, LlmRequest, Role};
 use crate::sandbox::capabilities::parse_capabilities;
-use crate::sandbox::{validate_script, SandboxLimits};
+use crate::sandbox::db::SandboxDb;
+use crate::sandbox::{
+    execute_script, validate_script, EntryPoint, ExecutionResult, SandboxLimits,
+};
 use crate::tg::{TgGateway, TgMessage};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
@@ -34,11 +37,12 @@ Reply with ONLY a valid JSON object matching this exact schema (no markdown fenc
   "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"]
 }
 
-STRICT SAFETY & NON-IMPERSONATION RULES:
-1. NEVER propose deleting messages — `delete_message` does NOT exist and is permanently forbidden.
-2. NEVER propose editing the user's human messages or acting stealthily on the user's behalf. Every outgoing message is automatically stamped with `⚒️ tgfucina · <script>`, and `tg.react(msgId)` ALWAYS reacts strictly with the robot emoji `🤖`.
-3. Request ONLY the minimum capabilities needed. Prefer pure deterministic JS over `llm_call` unless AI summarization/classification is truly required.
-4. Prefer `db_storage` (isolated per-sandbox SQLite DB) whenever the script tracks structured data, scores, history, or multi-field state; use `kv_storage` for tiny single-key values.
+STRICT SAFETY, NON-RETROACTIVE & NON-IMPERSONATION RULES:
+1. NON-RETROACTIVE BY DEFAULT: Scripts MUST operate ONLY on new messages arriving after activation (or future scheduled windows using `sinceUnix: ctx.activated_at_unix`), NEVER backfilling or scanning historical messages sent before activation — UNLESS the user explicitly asks to backfill/scan past history.
+2. NEVER propose deleting messages — `delete_message` does NOT exist and is permanently forbidden.
+3. NEVER propose editing the user's human messages or acting stealthily on the user's behalf. Every outgoing message is automatically stamped with `⚒️ tgfucina · <script>`, and `tg.react(msgId)` ALWAYS reacts strictly with the robot emoji `🤖`.
+4. Request ONLY the minimum capabilities needed. Prefer pure deterministic JS over `llm_call` unless AI summarization/classification is truly required.
+5. Prefer `db_storage` (isolated per-sandbox SQLite DB) whenever the script tracks structured data, scores, history, or multi-field state; use `kv_storage` for tiny single-key values.
 "#;
 
 const GENERATOR_SYSTEM_PROMPT: &str = r#"You are tgfucina, an expert JavaScript engineer generating sandboxed Telegram MTProto userbot scripts for QuickJS (ES2020).
@@ -63,7 +67,7 @@ ENTRYPOINT RULES:
 - Do NOT use `export` or `import`; define top-level functions directly.
 
 SANDBOX RUNTIME API (all host calls are async and already locked to the script's approved chat_id & thread_id):
-- `ctx`: `{ script_id, script_name, chat_id, thread_id, dry_run, now_iso, now_unix, message? }`
+- `ctx`: `{ script_id, script_name, chat_id, thread_id, dry_run, now_iso, now_unix, activated_at_unix, message? }`
   where `message` (present in `onMessage`) is:
   `{ id, chat_id, thread_id, sender_id, sender_name, sender_username, sender_is_bot, text, date_unix, outgoing, reply_to_msg_id, reactions: [{ emoji, count }] }`
 - `tg` (NEVER pass chat_id; scope is enforced by host; NO deleteMessage exists):
@@ -93,9 +97,10 @@ SAFETY & QUALITY RULES:
 2. NEVER request `delete_message` or call `tg.deleteMessage` (permanently forbidden).
 3. NEVER request `llm_call` unless the task genuinely requires runtime LLM intelligence; prefer pure deterministic JS.
 4. ALWAYS escape user-supplied names/text with `escapeHtml(...)` before embedding in HTML messages, and keep all HTML tags strictly balanced.
-5. In `onMessage`, ignore `ctx.message.outgoing` (or bot-stamped messages) when needed to avoid self-trigger loops.
-6. Handle empty chat history, missing/empty `text`, null `sender_username`, and empty `reactions` arrays gracefully without throwing.
-7. When using `db`, always use `CREATE TABLE IF NOT EXISTS ...` before querying so fresh/empty databases work cleanly.
+5. NON-RETROACTIVE BY DEFAULT: Do NOT backfill or scan historical messages sent before `ctx.activated_at_unix` unless the user explicitly asked for historical backfill. In `onMessage`, process only `ctx.message` and do not scan old history unless required.
+6. In `onMessage`, remember that `tgfucina`'s own stamped messages are ALREADY filtered out by the host before `onMessage` runs, whereas messages sent by the owner themselves have `ctx.message.outgoing === true`. Do NOT blindly skip `ctx.message.outgoing` when the owner also participates in the chat/game — only skip outgoing messages if explicitly requested.
+7. Handle empty chat history, missing/empty `text`, null `sender_username`, and empty `reactions` arrays gracefully without throwing.
+8. When using `db`, always use `CREATE TABLE IF NOT EXISTS ...` before querying so fresh/empty databases work cleanly.
 "#;
 
 const ERROR_DIAGNOSIS_SYSTEM_PROMPT: &str = r#"You are tgfucina's runtime error diagnostician and repair assistant.
@@ -116,6 +121,70 @@ RULES:
 - Always preserve the script's required entrypoint (`run`, `onMessage`, `onSchedule`, or both for `hybrid`).
 - Always escape user-supplied strings with `escapeHtml(...)` and guard null/undefined fields and empty arrays.
 "#;
+
+const SELF_CHECK_SYSTEM_PROMPT: &str = r#"You are tgfucina's script self-checker and verifier.
+The user invoked `.check` while replying to a specific Telegram message to verify whether a script behaved as intended on that message.
+
+You are given:
+- The script's requirements/prompt, metadata (`trigger_kind`, `match_regex`, `capabilities`), and full JavaScript code.
+- The exact Telegram message the user replied to (`id`, `sender_name`, `outgoing`, `sender_is_bot`, `text`, `reply_to_msg_id`, `reactions`).
+- Whether `match_regex` matched.
+- The exact isolated dry-run replay result (errors, logs, simulated Telegram/DB/KV actions) AND a snapshot of the script's live SandboxDB & recent runs.
+- An optional note from the user describing what they expected.
+
+Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
+{
+  "reasoning": "Step-by-step CoT tracing the message through match_regex, code branches (including outgoing/bot checks, regex captures, SQL queries), and comparing expected vs actual behavior.",
+  "verdict": "pass" | "mismatch" | "error",
+  "expected": "1-2 concise sentences describing what the script SHOULD have done on this message.",
+  "actual": "1-2 concise sentences describing what the script ACTUALLY did on this message (and why).",
+  "needs_fix": true | false,
+  "diagnosis": "Concise root cause if verdict is mismatch or error, or empty string if pass.",
+  "fix_summary": "1 concise sentence summarizing the fix if needs_fix is true, else empty string.",
+  "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"],
+  "code": "Full corrected JavaScript source code if needs_fix is true, else empty string"
+}
+
+RULES:
+- Be ruthlessly honest: if the script skipped a valid message (e.g. because `msg.outgoing` was true, or a regex didn't match `#123` vs `123`, or emoji parsing missed an icon), set `verdict: "mismatch"`, `needs_fix: true`, and provide a clean corrected `code`.
+- Note: a proposed fix updates `code` and `capabilities`. If `match_regex` itself blocked the message, clearly state that in `diagnosis` so the user knows to also run `.revise` if `match_regex` needs changing.
+- NEVER add `delete_message` (permanently forbidden).
+- Preserve the script's required entrypoint (`onMessage`, `run`, `onSchedule`, or both for `hybrid`).
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelfCheckSpec {
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    pub verdict: String,
+    pub expected: String,
+    pub actual: String,
+    #[serde(default)]
+    pub needs_fix: bool,
+    #[serde(default)]
+    pub diagnosis: String,
+    #[serde(default)]
+    pub fix_summary: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SelfCheckResult {
+    pub script: ScriptRow,
+    pub target_msg_id: i32,
+    pub regex_matched: Option<bool>,
+    pub replay: ExecutionResult,
+    pub verdict: String,
+    pub expected: String,
+    pub actual: String,
+    pub diagnosis: String,
+    pub reasoning: String,
+    pub fix_proposal: Option<FixProposalRow>,
+    pub trace_id: Option<i64>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NaturalProposalSpec {
@@ -1519,6 +1588,371 @@ fn format_harness_trace_log(report: &HarnessReport) -> String {
     lines.join("\n")
 }
 
+// ── Phase 4: On-Demand Self-Check on a Specific Message (.check) ─────────
+
+/// Replays a script in isolated dry-run mode against a specific Telegram message
+/// (e.g., the message the user replied to when invoking `.check`), inspects its
+/// `match_regex`, live SandboxDB state, KV state, and recent runs, and asks the
+/// LLM to compare Expected vs Actual behavior — automatically proposing a fix if
+/// a mismatch or error is found.
+#[allow(clippy::too_many_arguments)]
+pub async fn self_check_script_on_message(
+    db: &Db,
+    llm: &LlmClient,
+    tg: Arc<dyn TgGateway>,
+    script: &ScriptRow,
+    target_msg: &TgMessage,
+    expected_note: Option<&str>,
+    limits: &SandboxLimits,
+) -> Result<SelfCheckResult> {
+    let regex_matched = script
+        .match_regex
+        .as_deref()
+        .and_then(|pat| Regex::new(pat).ok().map(|re| re.is_match(&target_msg.text)));
+
+    let entry = match script.trigger_kind.as_str() {
+        "on_message" | "hybrid" => EntryPoint::OnMessage,
+        "cron" => EntryPoint::OnSchedule,
+        _ => EntryPoint::Run,
+    };
+
+    let replay = execute_script(
+        script,
+        entry,
+        Some(target_msg.clone()),
+        true,
+        limits.clone(),
+        db.clone(),
+        tg,
+        llm.clone(),
+    )
+    .await;
+
+    let state_snapshot = summarize_sandbox_state(db, script, limits).await;
+
+    let regex_status = match (script.match_regex.as_deref(), regex_matched) {
+        (Some(pat), Some(true)) => format!("MATCHED regex /{pat}/"),
+        (Some(pat), Some(false)) => format!(
+            "DID NOT MATCH regex /{pat}/ (IMPORTANT: in live on_message execution, the host runner would skip this message BEFORE calling onMessage! Replay below still invoked onMessage directly so you can inspect both the regex and the handler logic.)"
+        ),
+        (Some(pat), None) => format!("INVALID regex /{pat}/"),
+        (None, _) => "No match_regex configured (all non-bot messages in scope reach onMessage)".to_string(),
+    };
+
+    let actions_summary = if replay.actions.is_empty() {
+        "(none — no Telegram/DB/KV/LLM actions recorded during replay)".to_string()
+    } else {
+        replay
+            .actions
+            .iter()
+            .take(20)
+            .map(|a| {
+                let tag = if a.simulated { "[sim]" } else { "[real]" };
+                format!("- {tag} {}: {}", a.action, truncate_chars(&a.summary, 200))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let replay_logs = if replay.logs.trim().is_empty() {
+        "(no logs)".to_string()
+    } else {
+        truncate_chars(replay.logs.trim(), 1200)
+    };
+
+    let target_msg_json = serde_json::to_string_pretty(target_msg)
+        .unwrap_or_else(|_| format!("{{\"id\":{},\"text\":{:?}}}", target_msg.id, target_msg.text));
+
+    let note_block = expected_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| format!("\n\nUser's note on expected behavior:\n{n}"))
+        .unwrap_or_default();
+
+    let user_prompt = format!(
+        "Script #{id} '{name}' (v{ver}, status={status}, trigger={trig}, caps={caps})\n\
+        Original user requirements:\n{prompt}\n\n\
+        Current code:\n```js\n{code}\n```\n\n\
+        Target message the user replied to:\n```json\n{msg_json}\n```\n\n\
+        Pre-filter match_regex check:\n{regex_status}\n\n\
+        Isolated dry-run replay result (entrypoint={entry_name}, ok={ok}, duration={ms}ms):\n\
+        Error: {err}\n\
+        Actions:\n{actions}\n\
+        Logs:\n{logs}\n\n\
+        Live SandboxDB / KV / Recent Runs snapshot:\n{state}{note_block}\n\n\
+        Analyze what the script SHOULD have done vs what it ACTUALLY did on this message, and return ONLY the JSON verdict.",
+        id = script.id,
+        name = script.name,
+        ver = script.version,
+        status = script.status,
+        trig = script.trigger_kind,
+        caps = script.capabilities_json,
+        prompt = truncate_chars(&script.prompt, 1200),
+        code = script.code,
+        msg_json = target_msg_json,
+        regex_status = regex_status,
+        entry_name = entry.js_name(),
+        ok = replay.ok,
+        ms = replay.duration_ms,
+        err = replay.error.as_deref().unwrap_or("none"),
+        actions = actions_summary,
+        logs = replay_logs,
+        state = state_snapshot,
+        note_block = note_block,
+    );
+
+    let mut messages = vec![ChatTurn {
+        role: Role::User,
+        content: user_prompt.clone(),
+    }];
+
+    let mut parsed: Option<(SelfCheckSpec, String, i64, u64)> = None;
+    let mut last_err = String::new();
+
+    for attempt in 0..2 {
+        let req = LlmRequest {
+            system_prompt: SELF_CHECK_SYSTEM_PROMPT.to_string(),
+            messages: messages.clone(),
+            temperature: 0.2,
+            max_output_tokens: 4096,
+            json_mode: true,
+        };
+        let started = Instant::now();
+        let resp = complete_and_record_llm(db, llm, "script_self_check", Some(script.id), &req).await?;
+        let elapsed_ms = started.elapsed().as_millis() as i64;
+        let cleaned = extract_json_object(&resp.text);
+        match serde_json::from_str::<SelfCheckSpec>(cleaned) {
+            Ok(spec) => {
+                let cot = combine_cot(resp.reasoning.as_deref(), spec.reasoning.as_deref());
+                parsed = Some((spec, cot, elapsed_ms, resp.total_tokens));
+                break;
+            }
+            Err(err) => {
+                last_err = err.to_string();
+                if attempt == 0 {
+                    messages.push(ChatTurn {
+                        role: Role::Assistant,
+                        content: resp.text,
+                    });
+                    messages.push(ChatTurn {
+                        role: Role::User,
+                        content: format!(
+                            "Invalid JSON ({err}). Return ONLY a valid JSON object matching the self-check schema."
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let (spec, cot, llm_ms, total_tokens) =
+        parsed.ok_or_else(|| anyhow!("LLM did not return valid self-check JSON: {last_err}"))?;
+
+    let verdict = match spec.verdict.trim().to_lowercase().as_str() {
+        "pass" => "pass".to_string(),
+        "error" => "error".to_string(),
+        _ => "mismatch".to_string(),
+    };
+
+    let trace_log = format!(
+        "Self-check msg #{} on script #{} '{}' (v{})\nVerdict: {}\nRegex: {:?}\nReplay ok: {} ({}ms, {} actions)\nExpected: {}\nActual: {}{}",
+        target_msg.id,
+        script.id,
+        script.name,
+        script.version,
+        verdict,
+        regex_matched,
+        replay.ok,
+        replay.duration_ms,
+        replay.actions.len(),
+        spec.expected.trim(),
+        spec.actual.trim(),
+        if spec.diagnosis.trim().is_empty() {
+            String::new()
+        } else {
+            format!("\nDiagnosis: {}", spec.diagnosis.trim())
+        }
+    );
+
+    let trace_id = db
+        .record_build_trace(&NewBuildTrace {
+            entity_kind: "script".into(),
+            entity_id: Some(script.id),
+            stage: "self_check".into(),
+            status: if verdict == "pass" { "ok" } else { "error" }.into(),
+            provider: Some(llm.provider_name().into()),
+            model: Some(llm.model_name().into()),
+            duration_ms: llm_ms,
+            tokens: total_tokens as i64,
+            reasoning_text: cot.clone(),
+            log_text: trace_log,
+        })
+        .await
+        .ok();
+
+    let mut fix_proposal = None;
+    if spec.needs_fix && !spec.code.trim().is_empty() {
+        let candidate_caps = if spec.capabilities.is_empty() {
+            script.capabilities()
+        } else {
+            spec.capabilities.clone()
+        };
+        if let Ok(caps_set) = parse_capabilities(&candidate_caps) {
+            if validate_script(&spec.code, &script.trigger_kind)
+                .await
+                .is_ok()
+            {
+                let canonical_caps: Vec<String> =
+                    caps_set.iter().map(|c| c.as_str().to_string()).collect();
+                let summary = if spec.fix_summary.trim().is_empty() {
+                    format!(
+                        "Fix {} detected by .check on msg #{}",
+                        verdict, target_msg.id
+                    )
+                } else {
+                    spec.fix_summary.trim().to_string()
+                };
+                let diag = if spec.diagnosis.trim().is_empty() {
+                    spec.actual.trim().to_string()
+                } else {
+                    spec.diagnosis.trim().to_string()
+                };
+                let err_summary = format!(
+                    ".check on msg #{}: {} — {}",
+                    target_msg.id,
+                    verdict,
+                    truncate_chars(&diag, 280)
+                );
+                let history = serde_json::to_string(&vec![
+                    PromptTurnRecord {
+                        role: "user".into(),
+                        text: user_prompt,
+                    },
+                    PromptTurnRecord {
+                        role: "assistant".into(),
+                        text: serde_json::to_string(&spec).unwrap_or_default(),
+                    },
+                ])
+                .unwrap_or_else(|_| "[]".into());
+
+                if let Ok(fp) = db
+                    .create_fix_proposal(&NewFixProposal {
+                        script_id: script.id,
+                        run_id: None,
+                        from_version: script.version,
+                        chat_id: script.chat_id,
+                        thread_id: script.thread_id,
+                        error_summary: truncate_chars(&err_summary, 400),
+                        diagnosis_text: diag,
+                        fix_summary: summary,
+                        proposed_code: spec.code.clone(),
+                        proposed_capabilities: canonical_caps,
+                        steering_history_json: history,
+                    })
+                    .await
+                {
+                    fix_proposal = Some(fp);
+                }
+            }
+        }
+    }
+
+    Ok(SelfCheckResult {
+        script: script.clone(),
+        target_msg_id: target_msg.id,
+        regex_matched,
+        replay,
+        verdict,
+        expected: spec.expected.trim().to_string(),
+        actual: spec.actual.trim().to_string(),
+        diagnosis: spec.diagnosis.trim().to_string(),
+        reasoning: cot,
+        fix_proposal,
+        trace_id,
+    })
+}
+
+async fn summarize_sandbox_state(
+    db: &Db,
+    script: &ScriptRow,
+    limits: &SandboxLimits,
+) -> String {
+    let mut sections = Vec::new();
+
+    match SandboxDb::inspect_stats(&limits.sandbox_db_dir, script.id, limits.sandbox_db_max_mb)
+        .await
+    {
+        Ok(stats) if !stats.tables.is_empty() => {
+            let mut db_lines = vec![format!(
+                "SandboxDB ({} bytes, {} table(s)):",
+                stats.size_bytes,
+                stats.tables.len()
+            )];
+            let reader = SandboxDb::open_for_script(
+                &limits.sandbox_db_dir,
+                script.id,
+                limits.sandbox_db_max_mb,
+                true,
+            )
+            .await
+            .ok();
+            for t in stats.tables.iter().take(5) {
+                db_lines.push(format!("- Table '{}' ({} rows)", t.name, t.row_count));
+                if let Some(ref sdb) = reader {
+                    if let Ok(rows) = sdb.preview_table(&t.name, 5).await {
+                        if !rows.is_empty() {
+                            let preview = serde_json::to_string(&rows).unwrap_or_default();
+                            db_lines.push(format!(
+                                "  Sample rows: {}",
+                                truncate_chars(&preview, 400)
+                            ));
+                        }
+                    }
+                }
+            }
+            sections.push(db_lines.join("\n"));
+        }
+        _ => sections.push("SandboxDB: (empty / no tables yet)".to_string()),
+    }
+
+    if let Ok(kvs) = db.kv_list(script.id, None).await {
+        if !kvs.is_empty() {
+            let kv_lines: Vec<String> = kvs
+                .into_iter()
+                .take(10)
+                .map(|kv| format!("- {} = {}", kv.key, truncate_chars(&kv.value_json, 120)))
+                .collect();
+            sections.push(format!("KV Store:\n{}", kv_lines.join("\n")));
+        }
+    }
+
+    if let Ok(runs) = db.list_script_runs(script.id, 5).await {
+        if !runs.is_empty() {
+            let run_lines: Vec<String> = runs
+                .into_iter()
+                .map(|r| {
+                    format!(
+                        "- Run #{} ({}, dry_run={}): status={}, err={:?}, logs={}",
+                        r.id,
+                        r.trigger_source,
+                        r.dry_run != 0,
+                        r.status,
+                        r.error_message,
+                        truncate_chars(&r.logs_text, 140)
+                    )
+                })
+                .collect();
+            sections.push(format!("Recent Runs:\n{}", run_lines.join("\n")));
+        } else {
+            sections.push("Recent Runs: (none yet)".to_string());
+        }
+    } else {
+        sections.push("Recent Runs: (none yet)".to_string());
+    }
+
+    sections.join("\n\n")
+}
+
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 async fn format_scope_context(db: &Db, chat_id: i64, thread_id: Option<i64>) -> Result<String> {
@@ -1959,5 +2393,104 @@ mod tests {
         let rolled = db.rollback_script_to_version(s.id, 1).await.unwrap();
         assert_eq!(rolled.version, 3);
         assert_eq!(rolled.status, "draft");
+    }
+
+    #[tokio::test]
+    async fn self_check_detects_outgoing_skip_mismatch_and_creates_fix_proposal() {
+        let server = MockServer::start().await;
+
+        let check_payload = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "reasoning": "The target message has outgoing=true and the script immediately returns when msg.outgoing is true.",
+                    "content": serde_json::json!({
+                        "reasoning": "Script skipped owner's score because of msg.outgoing guard.",
+                        "verdict": "mismatch",
+                        "expected": "Should parse the Countryle score 3 and save it to SQLite, then react with 🤖.",
+                        "actual": "Exited immediately with zero actions because `if (msg.outgoing) return;` skipped the owner's own message.",
+                        "needs_fix": true,
+                        "diagnosis": "The script returned early on `ctx.message.outgoing`, ignoring the owner's own game score messages.",
+                        "fix_summary": "Remove the `msg.outgoing` early return so owner scores are tracked too.",
+                        "capabilities": ["db_storage", "react"],
+                        "code": "async function onMessage(ctx) { const msg = ctx.message; if (!msg || msg.sender_is_bot) return; const m = /#countryle\\s+(\\d+)/i.exec(msg.text || ''); if (!m) return; await db.exec('CREATE TABLE IF NOT EXISTS scores (user TEXT, score INTEGER)'); await db.exec('INSERT INTO scores (user, score) VALUES (?, ?)', [msg.sender_name, Number(m[1])]); await tg.react(msg.id); }"
+                    }).to_string()
+                }
+            }],
+            "usage": { "prompt_tokens": 80, "completion_tokens": 65, "total_tokens": 145 }
+        });
+
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(check_payload))
+            .mount(&server)
+            .await;
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let tg = Arc::new(crate::tg::MockTgGateway::new());
+        let llm = LlmClient::new(
+            "openai",
+            "gpt-4o-mini".into(),
+            "sk-test".into(),
+            Some(server.uri()),
+            false,
+        )
+        .unwrap();
+
+        let s = db
+            .create_script(&NewScript {
+                name: "countryle-tracker".into(),
+                description: "Tracks Countryle scores".into(),
+                prompt: "Track #countryle scores in this topic".into(),
+                code: "async function onMessage(ctx) { const msg = ctx.message; if (!msg || msg.outgoing || msg.sender_is_bot) return; await tg.react(msg.id); }".into(),
+                chat_id: -100123,
+                thread_id: Some(16),
+                trigger_kind: "on_message".into(),
+                cron_expr: None,
+                match_regex: Some("(?i)#countryle".into()),
+                capabilities: vec!["db_storage".into(), "react".into()],
+                max_writes_per_run: 2,
+            })
+            .await
+            .unwrap();
+
+        let target_msg = TgMessage {
+            id: 555,
+            chat_id: -100123,
+            thread_id: 16,
+            sender_id: Some(95056116),
+            sender_name: "Fabio".into(),
+            sender_username: Some("Fabietto15".into()),
+            sender_is_bot: false,
+            text: "#countryle 3\n🟩🟩🟩".into(),
+            date_unix: Utc::now().timestamp(),
+            outgoing: true,
+            reply_to_msg_id: None,
+            reactions: vec![],
+        };
+
+        let res = self_check_script_on_message(
+            &db,
+            &llm,
+            tg,
+            &s,
+            &target_msg,
+            Some("Should have recorded my Countryle score of 3"),
+            &test_limits(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.verdict, "mismatch");
+        assert_eq!(res.regex_matched, Some(true));
+        assert!(res.replay.ok);
+        assert!(res.replay.actions.is_empty(), "buggy script should have taken 0 actions");
+        assert!(res.reasoning.contains("outgoing=true"));
+        assert!(res.trace_id.is_some());
+        let fp = res.fix_proposal.expect("expected automatic fix proposal");
+        assert_eq!(fp.status, "pending");
+        assert!(fp.fix_summary.contains("msg.outgoing"));
+
+        let traces = db.list_build_traces(Some("script"), Some(s.id), 10).await.unwrap();
+        assert!(traces.iter().any(|t| t.stage == "self_check"));
     }
 }

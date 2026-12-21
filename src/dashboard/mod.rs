@@ -51,6 +51,7 @@ pub fn build_router(state: Arc<DashboardState>) -> Router {
         .route("/api/scripts/{id}/approve", post(api::approve_script))
         .route("/api/scripts/{id}/pause", post(api::pause_script))
         .route("/api/scripts/{id}/run", post(api::run_script))
+        .route("/api/scripts/{id}/check", post(api::check_script))
         .route("/api/scripts/{id}/runs", get(api::list_script_runs))
         .route("/api/scripts/{id}/kv", get(api::list_script_kv))
         .route("/api/scripts/{id}/kv/{key}", delete(api::delete_script_kv))

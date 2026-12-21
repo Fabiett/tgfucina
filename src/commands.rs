@@ -2,7 +2,8 @@ use crate::db::{BuildTraceRow, FixProposalRow, ProposalRow, ScriptRow};
 use crate::format::{escape_html, is_branded_bot_message, truncate_chars};
 use crate::generator::{
     accept_and_apply_fix_proposal, create_script_proposal, implement_proposal,
-    revise_existing_script, steer_fix_proposal, steer_script_proposal,
+    revise_existing_script, self_check_script_on_message, steer_fix_proposal,
+    steer_script_proposal, SelfCheckResult,
 };
 use crate::harness::HarnessReport;
 use crate::runner::Runner;
@@ -43,6 +44,7 @@ pub fn is_known_command(text: &str) -> bool {
             | ".show"
             | ".dryrun"
             | ".run"
+            | ".check"
             | ".approve"
             | ".pause"
             | ".resume"
@@ -205,6 +207,16 @@ pub async fn handle_command(
             let reply = handle_run_cmd(runner, args, false, replied_msg).await?;
             send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
+        ".check" => {
+            let (res, reply) = handle_check(runner, msg, args, replied_msg).await?;
+            let sent_id = send_context_reply(runner, msg, self_user_id, &reply).await?;
+            if let Some(ref fp) = res.fix_proposal {
+                let _ = runner
+                    .db
+                    .set_fix_proposal_bot_msg(fp.id, sent_id as i64)
+                    .await;
+            }
+        }
         ".approve" => {
             let reply = handle_approve(runner, msg, args).await?;
             send_context_reply(runner, msg, self_user_id, &reply).await?;
@@ -277,7 +289,7 @@ fn render_help(runner: &Arc<Runner>) -> String {
         "<b>Commands (Groups, Topics &amp; Saved Messages)</b>\n\
         • <code>.new &lt;idea&gt;</code> — Propose a script in plain language (auto-targets current chat/topic &amp; reads replied-to message)\n\
         • <code>.steer [id] &lt;changes&gt;</code> · <code>.ok [id]</code> · <code>.no [id]</code> — Refine, build+test, or cancel a proposal\n\
-        • <code>.approve [id]</code> · <code>.dryrun &lt;id&gt;</code> · <code>.run &lt;id&gt;</code> — Activate or test scripts\n\
+        • <code>.approve [id]</code> · <code>.dryrun &lt;id&gt;</code> · <code>.run &lt;id&gt;</code> · <code>.check [id] [expected]</code> — Activate, test, or self-check a replied-to message\n\
         • <code>.fix [id]</code> · <code>.steerfix [id] &lt;hint&gt;</code> · <code>.dismiss [id]</code> — Handle runtime error fixes (versioned)\n\
         • <code>.revise &lt;id&gt; &lt;changes&gt;</code> · <code>.versions &lt;id&gt;</code> · <code>.rollback &lt;id&gt; &lt;ver&gt;</code>\n\
         • <code>.scripts</code> · <code>.show &lt;id&gt;</code> · <code>.pause &lt;id&gt;</code> · <code>.delete &lt;id&gt;</code>\n\
@@ -849,6 +861,187 @@ async fn handle_run_cmd(
         .await?;
 
     Ok(format_run_summary(&script, &res))
+}
+
+async fn handle_check(
+    runner: &Arc<Runner>,
+    msg: &TgMessage,
+    args: &str,
+    replied_msg: Option<&TgMessage>,
+) -> Result<(SelfCheckResult, String)> {
+    let target_msg = replied_msg.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Reply to the message you want to verify, then send: .check [script_id] [optional expected behavior]"
+        )
+    })?;
+
+    let trimmed = args.trim();
+    let (explicit_id, expected_note): (Option<i64>, Option<&str>) = if trimmed.is_empty() {
+        (None, None)
+    } else if let Ok(Some(id)) = parse_optional_id(trimmed) {
+        (Some(id), None)
+    } else {
+        let (opt_id, text) = split_optional_id_and_text(trimmed);
+        (opt_id, Some(text).filter(|s| !s.is_empty()))
+    };
+
+    let script = resolve_script_for_check(runner, msg, explicit_id).await?;
+    let limits = runner.sandbox_limits(runner.config.script_job_timeout_secs);
+    let res = self_check_script_on_message(
+        &runner.db,
+        &runner.llm,
+        runner.tg.clone(),
+        &script,
+        target_msg,
+        expected_note,
+        &limits,
+    )
+    .await?;
+
+    let card = format_self_check_card(&res);
+    Ok((res, card))
+}
+
+async fn resolve_script_for_check(
+    runner: &Arc<Runner>,
+    msg: &TgMessage,
+    explicit_id: Option<i64>,
+) -> Result<ScriptRow> {
+    if let Some(id) = explicit_id {
+        return runner
+            .db
+            .get_script(id)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("Script #{id} not found"));
+    }
+
+    let tid = if msg.thread_id > 0 {
+        Some(msg.thread_id)
+    } else {
+        None
+    };
+    let scripts = runner.db.list_scripts().await?;
+    let exact: Vec<ScriptRow> = scripts
+        .iter()
+        .filter(|s| s.chat_id == msg.chat_id && s.thread_id == tid)
+        .cloned()
+        .collect();
+    let candidates = if !exact.is_empty() {
+        exact
+    } else {
+        scripts
+            .into_iter()
+            .filter(|s| s.chat_id == msg.chat_id && s.thread_id.is_none())
+            .collect()
+    };
+
+    match candidates.len() {
+        1 => Ok(candidates.into_iter().next().unwrap()),
+        0 => bail!(
+            "No scripts found for this chat/topic. Specify an ID: .check <script_id> [expected]"
+        ),
+        _ => {
+            let list = candidates
+                .iter()
+                .take(10)
+                .map(|s| format!("• #{} {} ({})", s.id, s.name, s.status))
+                .collect::<Vec<_>>()
+                .join("\n");
+            bail!(
+                "Multiple scripts exist here — specify which one to check:\n{list}\nUsage: .check <script_id> [expected]"
+            );
+        }
+    }
+}
+
+pub fn format_self_check_card(res: &SelfCheckResult) -> String {
+    let (icon, label) = match res.verdict.as_str() {
+        "pass" => ("✅", "PASS"),
+        "error" => ("❌", "ERROR"),
+        _ => ("⚠️", "MISMATCH"),
+    };
+
+    let mut out = format!(
+        "{icon} <b>Self-Check [{label}] — #{} {}</b> (v{}, msg <code>#{}</code>)\n\
+        • <b>Expected:</b> {}\n\
+        • <b>Actual:</b> {}",
+        res.script.id,
+        escape_html(&res.script.name),
+        res.script.version,
+        res.target_msg_id,
+        escape_html(&truncate_chars(&res.expected, 220)),
+        escape_html(&truncate_chars(&res.actual, 220)),
+    );
+
+    if let Some(ref fp) = res.fix_proposal {
+        out.push_str(&format!(
+            "\n💡 <b>Fix #F{}:</b> {}\nReply <code>.fix</code> → test &amp; save <b>v{}</b> · <code>.steerfix &lt;hint&gt;</code> · <code>.dismiss</code>",
+            fp.id,
+            escape_html(&truncate_chars(&fp.fix_summary, 140)),
+            res.script.version + 1,
+        ));
+    }
+
+    let mut details = Vec::new();
+    if let Some(matched) = res.regex_matched {
+        let pat = res.script.match_regex.as_deref().unwrap_or("");
+        details.push(format!(
+            "<b>match_regex:</b> <code>/{}/</code> → {}",
+            escape_html(pat),
+            if matched { "matched" } else { "NO MATCH" }
+        ));
+    }
+    details.push(format!(
+        "<b>Dry-run replay:</b> {} ({}ms, {} action(s))",
+        if res.replay.ok { "ok" } else { "error" },
+        res.replay.duration_ms,
+        res.replay.actions.len(),
+    ));
+    if !res.replay.actions.is_empty() {
+        for a in res.replay.actions.iter().take(8) {
+            details.push(format!(
+                "• <code>{}</code> — {}",
+                escape_html(&a.action),
+                escape_html(&truncate_chars(&a.summary, 140))
+            ));
+        }
+    }
+    if let Some(ref err) = res.replay.error {
+        details.push(format!(
+            "<b>Replay error:</b> <code>{}</code>",
+            escape_html(&truncate_chars(err, 400))
+        ));
+    }
+    if !res.replay.logs.trim().is_empty() {
+        details.push(format!(
+            "<b>Logs:</b>\n<pre>{}</pre>",
+            escape_html(&truncate_chars(res.replay.logs.trim(), 500))
+        ));
+    }
+    if !res.diagnosis.trim().is_empty() {
+        details.push(format!(
+            "<b>Diagnosis:</b> {}",
+            escape_html(&truncate_chars(&res.diagnosis, 400))
+        ));
+    }
+    if !res.reasoning.trim().is_empty() {
+        details.push(format!(
+            "<b>🧠 CoT:</b>\n{}",
+            escape_html(&truncate_chars(res.reasoning.trim(), 700))
+        ));
+    }
+    if let Some(ref fp) = res.fix_proposal {
+        details.push(format!(
+            "<b>Proposed code:</b>\n<pre>{}</pre>",
+            escape_html(&truncate_chars(&fp.proposed_code, 1000))
+        ));
+    }
+
+    out.push_str(&format!(
+        "\n<blockquote expandable>{}</blockquote>",
+        details.join("\n")
+    ));
+    out
 }
 
 async fn handle_set_status(runner: &Arc<Runner>, args: &str, status: &str) -> Result<String> {

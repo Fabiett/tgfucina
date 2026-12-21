@@ -3,8 +3,8 @@ use crate::db::ScriptUpdate;
 use crate::format::is_branded_bot_message;
 use crate::generator::{
     accept_and_apply_fix_proposal, create_script_proposal, generate_new_script,
-    implement_proposal, normalize_and_validate_cron, revise_existing_script, steer_fix_proposal,
-    steer_script_proposal,
+    implement_proposal, normalize_and_validate_cron, revise_existing_script,
+    self_check_script_on_message, steer_fix_proposal, steer_script_proposal,
 };
 use crate::sandbox::capabilities::{capability_warnings, parse_capabilities};
 use crate::sandbox::db::SandboxDb;
@@ -815,6 +815,79 @@ pub async fn run_script(
         Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CheckScriptBody {
+    pub msg_id: i32,
+    #[serde(default)]
+    pub expected_note: Option<String>,
+}
+
+pub async fn check_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<CheckScriptBody>,
+) -> impl IntoResponse {
+    let script = match state.runner.db.get_script(id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Script #{id} not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    let target_msg = match state
+        .runner
+        .tg
+        .get_message_by_id(script.chat_id, body.msg_id)
+        .await
+    {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({
+                    "error": format!("Message #{} not found in chat {}", body.msg_id, script.chat_id)
+                })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    let limits = state
+        .runner
+        .sandbox_limits(state.runner.config.script_job_timeout_secs);
+    match self_check_script_on_message(
+        &state.runner.db,
+        &state.runner.llm,
+        state.runner.tg.clone(),
+        &script,
+        &target_msg,
+        body.expected_note.as_deref(),
+        &limits,
+    )
+    .await
+    {
+        Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
         ),
     }

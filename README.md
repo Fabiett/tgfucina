@@ -36,6 +36,9 @@ flowchart LR
   - Invoke `.new <idea>` in **any group, forum topic, or Saved Messages** (automatically reads any replied-to message for context and always replies in a **separate stamped message**).
   - First produces a **natural-language proposal** (no code yet) that you can **Confirm** (`.ok`), **Steer** (`.steer <changes>`), or **Deny** (`.no`).
   - On confirmation, synthesizes ES2020 JavaScript and runs a multi-stage **Self-Testing & Self-Correcting Harness** (static syntax/schema → synthetic empty-chat & fixture tests + Telegram HTML validation → live read-only dry-run), automatically repairing errors before presenting a verified **`draft`** for explicit `.approve`.
+- **Non-Retroactive by Default & On-Demand `.check` Verification**:
+  - Proposed and generated scripts act only on **new messages after activation** (`ctx.activated_at_unix`) unless historical backfill is explicitly requested.
+  - Reply to any message with `.check [script_id] [expected]` to replay the script in isolated dry-run mode against that exact message, inspect its regex filter + live SandboxDB state, compare **Expected vs Actual** behavior via LLM (with CoT logged to `build_traces`), and automatically propose a versioned `.fix` if a mismatch is detected.
 - **Runtime Error Diagnosis & Versioned Fixes**:
   - When a script exits with an error, `tgfucina` posts a **concise expandable error card** (`<blockquote expandable>`) in the group with an LLM root-cause diagnosis and proposed fix.
   - Reply `.fix` (or accept in the Web Studio Fix Inbox) to run the patch through the self-test harness and bump the script version (`v1 → v2 → …`) with full revision history & rollback (`.versions` / `.rollback`).
@@ -66,6 +69,7 @@ Owner dot-commands work in **any group, forum topic, or Saved Messages** (non-ow
 | `.versions <id>` / `.rollback <id> <ver>` | View version history or roll back to a previous version |
 | `.revise <id> <changes>` | Revise a script via LLM + self-test harness (bumps version to `draft`) |
 | `.dryrun <id>` / `.run <id>` | Dry-run safely (simulated writes, isolated DB) or run live |
+| `.check [id] [expected]` | Reply to any message to replay & self-check Expected vs Actual behavior (auto-proposes `.fix` on mismatch) |
 | `.show <id>` / `.scripts` / `.pause <id>` / `.delete <id>` | Inspect, list, pause, or delete scripts |
 | `.chats [filter]` / `.topics [chat_id]` | Sync & list dialogs and Forum Topics |
 | `.logs <id>` / `.status` / `.errors` / `.restart` | Execution logs, health & graceful restart |

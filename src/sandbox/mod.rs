@@ -285,6 +285,7 @@ pub struct ScriptContextPayload {
     pub dry_run: bool,
     pub now_iso: String,
     pub now_unix: i64,
+    pub activated_at_unix: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<TgMessage>,
 }
@@ -389,6 +390,9 @@ pub async fn execute_script(
     };
 
     let now = Utc::now();
+    let activated_at_unix = chrono::DateTime::parse_from_rfc3339(&script.created_at)
+        .map(|dt| dt.timestamp())
+        .unwrap_or_else(|_| now.timestamp());
     let ctx_payload = ScriptContextPayload {
         script_id: script.id,
         script_name: script.name.clone(),
@@ -397,6 +401,7 @@ pub async fn execute_script(
         dry_run,
         now_iso: now.to_rfc3339(),
         now_unix: now.timestamp(),
+        activated_at_unix,
         message: incoming_message,
     };
     let ctx_json = serde_json::to_string(&ctx_payload).unwrap_or_else(|_| "{}".to_string());
