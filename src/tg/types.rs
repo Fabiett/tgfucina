@@ -69,6 +69,8 @@ pub struct TgMessage {
     pub text: String,
     pub date_unix: i64,
     pub outgoing: bool,
+    #[serde(default)]
+    pub is_forwarded: bool,
     pub reply_to_msg_id: Option<i32>,
     pub reactions: Vec<TgReactionCount>,
 }

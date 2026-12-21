@@ -186,6 +186,7 @@ pub async fn run_self_test_harness(
             text: String::new(),
             date_unix: chrono::Utc::now().timestamp(),
             outgoing: false,
+            is_forwarded: false,
             reply_to_msg_id: None,
             reactions: Vec::new(),
         };
@@ -233,6 +234,7 @@ pub async fn run_self_test_harness(
                 text: sample_trigger_text.clone(),
                 date_unix: now - 3600,
                 outgoing: false,
+                is_forwarded: false,
                 reply_to_msg_id: None,
                 reactions: vec![
                     TgReactionCount {
@@ -256,6 +258,7 @@ pub async fn run_self_test_harness(
                 text: "Replying to Alice with <b>raw</b> & symbols".into(),
                 date_unix: now - 1800,
                 outgoing: false,
+                is_forwarded: false,
                 reply_to_msg_id: Some(101),
                 reactions: Vec::new(),
             },
@@ -270,6 +273,7 @@ pub async fn run_self_test_harness(
                 text: "Automated alert".into(),
                 date_unix: now - 900,
                 outgoing: false,
+                is_forwarded: false,
                 reply_to_msg_id: None,
                 reactions: Vec::new(),
             },
@@ -284,6 +288,7 @@ pub async fn run_self_test_harness(
                 text: "⚒️ tgfucina · previous\nPrevious bot post".into(),
                 date_unix: now - 300,
                 outgoing: true,
+                is_forwarded: false,
                 reply_to_msg_id: None,
                 reactions: Vec::new(),
             },
@@ -337,8 +342,11 @@ pub async fn run_self_test_harness(
                 .await
                 .ok()
                 .and_then(|msgs| {
-                    msgs.into_iter()
-                        .find(|m| !m.sender_is_bot && !crate::format::is_branded_bot_message(&m.text))
+                    msgs.into_iter().find(|m| {
+                        !m.is_forwarded
+                            && !m.sender_is_bot
+                            && !crate::format::is_branded_bot_message(&m.text)
+                    })
                 })
             } else {
                 None
@@ -357,6 +365,7 @@ pub async fn run_self_test_harness(
                         text: build_sample_matching_text(script.match_regex.as_deref()),
                         date_unix: chrono::Utc::now().timestamp(),
                         outgoing: false,
+                        is_forwarded: false,
                         reply_to_msg_id: None,
                         reactions: Vec::new(),
                     }))

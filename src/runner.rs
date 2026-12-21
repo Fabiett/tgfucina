@@ -324,6 +324,11 @@ impl Runner {
     /// Routes an incoming MTProto message to either owner dot-commands (in Saved Messages,
     /// DMs, Groups, or Forum Topics) or matching `onMessage` hooks.
     pub async fn handle_incoming_message(self: &Arc<Self>, msg: TgMessage, self_user_id: i64) {
+        // Never act on forwarded messages (neither commands nor onMessage script triggers)
+        if msg.is_forwarded {
+            return;
+        }
+
         // Never self-trigger on tgfucina's own branded messages
         if is_branded_bot_message(&msg.text) {
             return;
@@ -530,6 +535,7 @@ mod tests {
             text: format!(".fix {}", fp.id),
             date_unix: 1_700_000_010,
             outgoing: true,
+            is_forwarded: false,
             reply_to_msg_id: None,
             reactions: vec![],
         };
@@ -567,6 +573,7 @@ mod tests {
             text: ".help".into(),
             date_unix: 1_700_000_000,
             outgoing: false,
+            is_forwarded: false,
             reply_to_msg_id: None,
             reactions: vec![],
         };
@@ -585,6 +592,7 @@ mod tests {
             text: ".help".into(),
             date_unix: 1_700_000_005,
             outgoing: true,
+            is_forwarded: false,
             reply_to_msg_id: None,
             reactions: vec![],
         };
@@ -596,5 +604,76 @@ mod tests {
         assert_eq!(actions[0].thread_id, Some(12));
         assert!(actions[0].payload.contains("⚒️ <b>tgfucina</b>"));
         assert!(actions[0].payload.contains(".new"));
+    }
+
+    #[tokio::test]
+    async fn forwarded_messages_are_ignored_for_both_commands_and_scripts() {
+        let cfg = Config::test_default();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let tg = Arc::new(MockTgGateway::new());
+        let llm = LlmClient::new("gemini", "gemini-2.5-flash".into(), "k".into(), None, false).unwrap();
+        let (tx, _rx) = watch::channel(None);
+        let runner = Runner::new(cfg, db.clone(), tg.clone(), llm, tx, Instant::now());
+
+        let script = db
+            .create_script(&NewScript {
+                name: "echo-hook".into(),
+                description: "reacts to non-forwarded messages".into(),
+                prompt: "react".into(),
+                code: "async function onMessage(ctx) { await tg.react(ctx.message.id, '🔥'); }".into(),
+                chat_id: -100777,
+                thread_id: Some(16),
+                trigger_kind: "on_message".into(),
+                cron_expr: None,
+                match_regex: None,
+                capabilities: vec!["react".into()],
+                max_writes_per_run: 2,
+            })
+            .await
+            .unwrap();
+        let _ = runner.approve_script(script.id).await.unwrap();
+
+        // Forwarded owner command must be ignored
+        let fwd_cmd = TgMessage {
+            id: 601,
+            chat_id: -100777,
+            thread_id: 16,
+            sender_id: Some(42),
+            sender_name: "Owner".into(),
+            sender_username: Some("owner".into()),
+            sender_is_bot: false,
+            text: ".help".into(),
+            date_unix: 1_700_000_020,
+            outgoing: true,
+            is_forwarded: true,
+            reply_to_msg_id: None,
+            reactions: vec![],
+        };
+        runner.handle_incoming_message(fwd_cmd, 42).await;
+
+        // Forwarded regular message must NOT trigger active on_message scripts
+        let fwd_msg = TgMessage {
+            id: 602,
+            chat_id: -100777,
+            thread_id: 16,
+            sender_id: Some(888),
+            sender_name: "Friend".into(),
+            sender_username: Some("friend".into()),
+            sender_is_bot: false,
+            text: "#Countryle 1767\nGuessed in 3 tries.".into(),
+            date_unix: 1_700_000_025,
+            outgoing: false,
+            is_forwarded: true,
+            reply_to_msg_id: None,
+            reactions: vec![],
+        };
+        runner.handle_incoming_message(fwd_msg, 42).await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        assert!(
+            tg.state.lock().await.sent_actions.is_empty(),
+            "forwarded messages must not trigger commands or scripts"
+        );
+        assert!(db.list_script_runs(script.id, 10).await.unwrap().is_empty());
     }
 }

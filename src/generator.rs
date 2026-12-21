@@ -69,7 +69,7 @@ ENTRYPOINT RULES:
 SANDBOX RUNTIME API (all host calls are async and already locked to the script's approved chat_id & thread_id):
 - `ctx`: `{ script_id, script_name, chat_id, thread_id, dry_run, now_iso, now_unix, activated_at_unix, message? }`
   where `message` (present in `onMessage`) is:
-  `{ id, chat_id, thread_id, sender_id, sender_name, sender_username, sender_is_bot, text, date_unix, outgoing, reply_to_msg_id, reactions: [{ emoji, count }] }`
+  `{ id, chat_id, thread_id, sender_id, sender_name, sender_username, sender_is_bot, text, date_unix, outgoing, is_forwarded, reply_to_msg_id, reactions: [{ emoji, count }] }`
 - `tg` (NEVER pass chat_id; scope is enforced by host; NO deleteMessage exists):
   - `await tg.getMessages({ limit?, offsetId?, minId?, sinceHours?, sinceUnix? })` -> array of message objects (requires `read_history`)
   - `await tg.getMessage(msgId)` -> single message object or null (requires `read_history`)
@@ -98,7 +98,7 @@ SAFETY & QUALITY RULES:
 3. NEVER request `llm_call` unless the task genuinely requires runtime LLM intelligence; prefer pure deterministic JS.
 4. ALWAYS escape user-supplied names/text with `escapeHtml(...)` before embedding in HTML messages, and keep all HTML tags strictly balanced.
 5. NON-RETROACTIVE BY DEFAULT: Do NOT backfill or scan historical messages sent before `ctx.activated_at_unix` unless the user explicitly asked for historical backfill. In `onMessage`, process only `ctx.message` and do not scan old history unless required.
-6. In `onMessage`, remember that `tgfucina`'s own stamped messages are ALREADY filtered out by the host before `onMessage` runs, whereas messages sent by the owner themselves have `ctx.message.outgoing === true`. Do NOT blindly skip `ctx.message.outgoing` when the owner also participates in the chat/game — only skip outgoing messages if explicitly requested.
+6. In `onMessage`, remember that `tgfucina`'s own stamped messages AND all forwarded messages (`is_forwarded === true`) are ALREADY ignored by the host before `onMessage` runs, whereas messages sent directly by the owner have `ctx.message.outgoing === true`. Do NOT blindly skip `ctx.message.outgoing` when the owner also participates in the chat/game — only skip outgoing messages if explicitly requested. When scanning history with `tg.getMessages`, also skip `m.is_forwarded` messages.
 7. Handle empty chat history, missing/empty `text`, null `sender_username`, and empty `reactions` arrays gracefully without throwing.
 8. When using `db`, always use `CREATE TABLE IF NOT EXISTS ...` before querying so fresh/empty databases work cleanly.
 "#;
@@ -1663,6 +1663,12 @@ pub async fn self_check_script_on_message(
     let target_msg_json = serde_json::to_string_pretty(target_msg)
         .unwrap_or_else(|_| format!("{{\"id\":{},\"text\":{:?}}}", target_msg.id, target_msg.text));
 
+    let forwarded_note = if target_msg.is_forwarded {
+        "\n\nIMPORTANT: This message is a FORWARDED message (is_forwarded=true). The live tgfucina host runtime strictly ignores all forwarded messages and will NEVER trigger commands or onMessage scripts on them."
+    } else {
+        ""
+    };
+
     let note_block = expected_note
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1673,7 +1679,7 @@ pub async fn self_check_script_on_message(
         "Script #{id} '{name}' (v{ver}, status={status}, trigger={trig}, caps={caps})\n\
         Original user requirements:\n{prompt}\n\n\
         Current code:\n```js\n{code}\n```\n\n\
-        Target message the user replied to:\n```json\n{msg_json}\n```\n\n\
+        Target message the user replied to:\n```json\n{msg_json}\n```{forwarded_note}\n\n\
         Pre-filter match_regex check:\n{regex_status}\n\n\
         Isolated dry-run replay result (entrypoint={entry_name}, ok={ok}, duration={ms}ms):\n\
         Error: {err}\n\
@@ -2464,6 +2470,7 @@ mod tests {
             text: "#countryle 3\n🟩🟩🟩".into(),
             date_unix: Utc::now().timestamp(),
             outgoing: true,
+            is_forwarded: false,
             reply_to_msg_id: None,
             reactions: vec![],
         };

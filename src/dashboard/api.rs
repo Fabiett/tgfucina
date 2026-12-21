@@ -781,7 +781,7 @@ pub async fn run_script(
             .ok()
             .and_then(|msgs| {
                 msgs.into_iter()
-                    .find(|m| !is_branded_bot_message(&m.text))
+                    .find(|m| !m.is_forwarded && !is_branded_bot_message(&m.text))
             });
         Some(recent.unwrap_or_else(|| TgMessage {
             id: 1,
@@ -794,6 +794,7 @@ pub async fn run_script(
             text: "Sample dry-run message".into(),
             date_unix: chrono::Utc::now().timestamp(),
             outgoing: false,
+            is_forwarded: false,
             reply_to_msg_id: None,
             reactions: vec![],
         }))

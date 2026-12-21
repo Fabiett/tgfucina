@@ -1376,6 +1376,7 @@ mod tests {
                 text: "Shipped PR #1".into(),
                 date_unix: 1_700_000_000,
                 outgoing: false,
+                is_forwarded: false,
                 reply_to_msg_id: None,
                 reactions: vec![TgReactionCount {
                     emoji: "🔥".into(),
@@ -1393,6 +1394,7 @@ mod tests {
                 text: "Nice!".into(),
                 date_unix: 1_700_000_010,
                 outgoing: false,
+                is_forwarded: false,
                 reply_to_msg_id: None,
                 reactions: vec![],
             });
@@ -1408,6 +1410,7 @@ mod tests {
                 text: "Other topic".into(),
                 date_unix: 1_700_000_020,
                 outgoing: false,
+                is_forwarded: false,
                 reply_to_msg_id: None,
                 reactions: vec![],
             });

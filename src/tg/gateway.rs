@@ -859,6 +859,10 @@ pub fn extract_reply_to_msg_id(raw: &tl::enums::Message) -> Option<i32> {
     }
 }
 
+pub fn extract_is_forwarded(raw: &tl::enums::Message) -> bool {
+    matches!(raw, tl::enums::Message::Message(m) if m.fwd_from.is_some())
+}
+
 pub fn extract_reactions_from_raw(raw: &tl::enums::Message) -> Vec<TgReactionCount> {
     let tl::enums::Message::Message(m) = raw else {
         return Vec::new();
@@ -921,6 +925,7 @@ fn convert_raw_tl_message(
         text: m.message.clone(),
         date_unix: m.date as i64,
         outgoing: m.out,
+        is_forwarded: m.fwd_from.is_some(),
         reply_to_msg_id: extract_reply_to_msg_id(raw),
         reactions: extract_reactions_from_raw(raw),
     })
@@ -969,6 +974,7 @@ pub fn convert_grammers_message(msg: &grammers_client::message::Message) -> TgMe
         text: msg.text().to_string(),
         date_unix: msg.date().as_second(),
         outgoing: msg.outgoing(),
+        is_forwarded: extract_is_forwarded(&msg.raw),
         reply_to_msg_id: extract_reply_to_msg_id(&msg.raw),
         reactions: extract_reactions_from_raw(&msg.raw),
     }
