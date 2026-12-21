@@ -442,8 +442,8 @@ impl TgGateway for GrammersGateway {
         self.write_limiter.check_and_record().await?;
         let peer_ref = self.resolve_peer_ref(scope.chat_id).await?;
         let branded = brand_bot_message(opts.script_label.as_deref(), text, opts.parse_mode.as_deref());
-
-        let input = build_input_message(&branded, &opts);
+        let (plain_text, entities) =
+            parse_and_clamp_message(&branded, opts.parse_mode.as_deref(), TELEGRAM_MAX_UTF16);
 
         // If scoped to a named forum topic (thread_id > 0), send via raw SendMessage
         // with InputReplyToMessage { top_msg_id: Some(thread_id), ... } so it always lands in the topic.
@@ -462,8 +462,6 @@ impl TgGateway for GrammersGateway {
                 quote_rich: None,
             });
 
-            let (plain_text, entities) =
-                parse_text_and_entities(&branded, opts.parse_mode.as_deref());
             let random_id = generate_random_id();
             let updates = self
                 .client
@@ -500,11 +498,14 @@ impl TgGateway for GrammersGateway {
 
             extract_sent_msg_id(&updates)
         } else {
-            let input = if let Some(reply_id) = opts.reply_to {
-                input.reply_to(Some(reply_id))
-            } else {
-                input
-            };
+            let mut input = InputMessage::new()
+                .text(plain_text)
+                .fmt_entities(entities)
+                .silent(opts.silent)
+                .link_preview(false);
+            if let Some(reply_id) = opts.reply_to {
+                input = input.reply_to(Some(reply_id));
+            }
             let sent = self
                 .client
                 .send_message(peer_ref, input)
@@ -542,7 +543,13 @@ impl TgGateway for GrammersGateway {
         self.write_limiter.check_and_record().await?;
         let peer_ref = self.resolve_peer_ref(scope.chat_id).await?;
         let branded = brand_bot_message(opts.script_label.as_deref(), text, opts.parse_mode.as_deref());
-        let input = build_input_message(&branded, &opts);
+        let (plain_text, entities) =
+            parse_and_clamp_message(&branded, opts.parse_mode.as_deref(), TELEGRAM_MAX_UTF16);
+        let input = InputMessage::new()
+            .text(plain_text)
+            .fmt_entities(entities)
+            .silent(opts.silent)
+            .link_preview(false);
         self.client
             .edit_message(peer_ref, msg_id, input)
             .await
@@ -566,7 +573,12 @@ impl TgGateway for GrammersGateway {
             auth: PeerAuth::default(),
         };
         let branded = brand_bot_message(None, text, Some("html"));
-        let input = InputMessage::new().html(&branded).link_preview(false);
+        let (plain_text, entities) =
+            parse_and_clamp_message(&branded, Some("html"), TELEGRAM_MAX_UTF16);
+        let input = InputMessage::new()
+            .text(plain_text)
+            .fmt_entities(entities)
+            .link_preview(false);
         let sent = self
             .client
             .send_message(peer_ref, input)
@@ -580,12 +592,118 @@ impl TgGateway for GrammersGateway {
     }
 }
 
-fn build_input_message(text: &str, opts: &SendOpts) -> InputMessage {
-    let base = match opts.parse_mode.as_deref().map(|s| s.to_lowercase()).as_deref() {
-        Some("plain") | Some("text") => InputMessage::new().text(text),
-        _ => InputMessage::new().html(text),
-    };
-    base.silent(opts.silent).link_preview(false)
+/// Safe UTF-16 code-unit ceiling below Telegram's hard 4,096 limit so
+/// `400: MESSAGE_TOO_LONG` can never occur on any outgoing message or edit.
+pub const TELEGRAM_MAX_UTF16: usize = 4000;
+const TELEGRAM_MAX_ENTITIES: usize = 100;
+const TRUNCATION_SUFFIX: &str = "\n\n… [truncated — see Web Studio or .show/.trace]";
+
+/// Parses HTML (or plain text) into `(plain_text, MessageEntity[])` and strictly clamps
+/// the rendered message to `max_utf16` UTF-16 code units, safely clipping all entities
+/// so no tag is broken and Telegram never rejects the payload with `MESSAGE_TOO_LONG`.
+pub fn parse_and_clamp_message(
+    text: &str,
+    parse_mode: Option<&str>,
+    max_utf16: usize,
+) -> (String, Vec<tl::enums::MessageEntity>) {
+    let (plain, mut entities) = parse_text_and_entities(text, parse_mode);
+    let total_utf16 = plain.encode_utf16().count();
+    if total_utf16 <= max_utf16 {
+        entities.truncate(TELEGRAM_MAX_ENTITIES);
+        return (plain, entities);
+    }
+
+    tracing::warn!(
+        original_utf16 = total_utf16,
+        max_utf16,
+        "Clamping oversized Telegram message to avoid MESSAGE_TOO_LONG"
+    );
+
+    let suffix_utf16 = TRUNCATION_SUFFIX.encode_utf16().count();
+    let budget = max_utf16.saturating_sub(suffix_utf16);
+
+    let mut cut_byte = 0usize;
+    let mut used_utf16 = 0usize;
+    for (idx, ch) in plain.char_indices() {
+        let len16 = ch.len_utf16();
+        if used_utf16 + len16 > budget {
+            break;
+        }
+        used_utf16 += len16;
+        cut_byte = idx + ch.len_utf8();
+    }
+
+    // Prefer snapping back to a nearby newline for readability (within last 120 bytes)
+    if let Some(nl) = plain[..cut_byte].rfind('\n') {
+        if cut_byte.saturating_sub(nl) <= 120 && nl > cut_byte / 2 {
+            cut_byte = nl;
+        }
+    }
+
+    let prefix = &plain[..cut_byte];
+    let cut_utf16 = prefix.encode_utf16().count() as i32;
+
+    let clipped: Vec<tl::enums::MessageEntity> = entities
+        .into_iter()
+        .filter_map(|ent| clip_entity(ent, cut_utf16))
+        .take(TELEGRAM_MAX_ENTITIES)
+        .collect();
+
+    let mut out = String::with_capacity(prefix.len() + TRUNCATION_SUFFIX.len());
+    out.push_str(prefix);
+    out.push_str(TRUNCATION_SUFFIX);
+    (out, clipped)
+}
+
+fn clip_entity(
+    mut entity: tl::enums::MessageEntity,
+    max_utf16: i32,
+) -> Option<tl::enums::MessageEntity> {
+    let offset = entity.offset();
+    let length = entity.length();
+    if offset < 0 || offset >= max_utf16 || length <= 0 {
+        return None;
+    }
+    let new_len = length.min(max_utf16 - offset);
+    if new_len <= 0 {
+        return None;
+    }
+    if new_len != length {
+        set_entity_length(&mut entity, new_len);
+    }
+    Some(entity)
+}
+
+fn set_entity_length(entity: &mut tl::enums::MessageEntity, new_len: i32) {
+    use tl::enums::MessageEntity as E;
+    match entity {
+        E::Unknown(i) => i.length = new_len,
+        E::Mention(i) => i.length = new_len,
+        E::Hashtag(i) => i.length = new_len,
+        E::BotCommand(i) => i.length = new_len,
+        E::Url(i) => i.length = new_len,
+        E::Email(i) => i.length = new_len,
+        E::Bold(i) => i.length = new_len,
+        E::Italic(i) => i.length = new_len,
+        E::Code(i) => i.length = new_len,
+        E::Pre(i) => i.length = new_len,
+        E::TextUrl(i) => i.length = new_len,
+        E::MentionName(i) => i.length = new_len,
+        E::InputMessageEntityMentionName(i) => i.length = new_len,
+        E::Phone(i) => i.length = new_len,
+        E::Cashtag(i) => i.length = new_len,
+        E::Underline(i) => i.length = new_len,
+        E::Strike(i) => i.length = new_len,
+        E::BankCard(i) => i.length = new_len,
+        E::Spoiler(i) => i.length = new_len,
+        E::CustomEmoji(i) => i.length = new_len,
+        E::Blockquote(i) => i.length = new_len,
+        E::FormattedDate(i) => i.length = new_len,
+        E::DiffInsert(i) => i.length = new_len,
+        E::DiffReplace(i) => i.length = new_len,
+        E::DiffDelete(i) => i.length = new_len,
+        E::TonAddress(i) => i.length = new_len,
+    }
 }
 
 fn parse_text_and_entities(
@@ -685,7 +803,17 @@ pub fn extract_reply_to_msg_id(raw: &tl::enums::Message) -> Option<i32> {
         tl::enums::Message::Empty(_) => None,
     };
     match reply_to {
-        Some(tl::enums::MessageReplyHeader::Header(h)) => h.reply_to_msg_id,
+        // In Telegram forum topics, a top-level message (not replying to any specific message)
+        // carries `forum_topic = true, reply_to_top_id = None, reply_to_msg_id = Some(topic_id)`.
+        // Only treat `reply_to_msg_id` as an explicit reply when `reply_to_top_id` is present
+        // (or when `forum_topic` is false).
+        Some(tl::enums::MessageReplyHeader::Header(h)) => {
+            if h.forum_topic && h.reply_to_top_id.is_none() {
+                None
+            } else {
+                h.reply_to_msg_id
+            }
+        }
         _ => None,
     }
 }
@@ -985,5 +1113,48 @@ impl TgGateway for MockTgGateway {
         let branded = brand_bot_message(None, text, Some("html"));
         guard.saved_messages.push(branded);
         Ok(id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clamp_keeps_short_messages_untouched() {
+        let html = "⚒️ <b>tgfucina</b>\nHello <code>world</code> 🤖";
+        let (plain, entities) = parse_and_clamp_message(html, Some("html"), TELEGRAM_MAX_UTF16);
+        assert!(plain.contains("Hello world 🤖"));
+        assert!(!plain.contains("[truncated"));
+        assert_eq!(entities.len(), 2);
+    }
+
+    #[test]
+    fn clamp_enforces_utf16_limit_and_clips_entities_safely() {
+        let big_body = "Line with emoji 🤖🟢🟡 and text.\n".repeat(250);
+        let html = format!(
+            "⚒️ <b>tgfucina</b>\n<blockquote expandable><b>Trace:</b>\n{big_body}</blockquote>\n<b>Footer</b>"
+        );
+        let (clamped, entities) = parse_and_clamp_message(&html, Some("html"), TELEGRAM_MAX_UTF16);
+        let utf16_len = clamped.encode_utf16().count();
+        assert!(
+            utf16_len <= TELEGRAM_MAX_UTF16,
+            "expected <= {}, got {}",
+            TELEGRAM_MAX_UTF16,
+            utf16_len
+        );
+        assert!(clamped.ends_with(TRUNCATION_SUFFIX));
+        assert!(!entities.is_empty());
+        for ent in &entities {
+            assert!(ent.offset() >= 0);
+            assert!(ent.length() > 0);
+            assert!(
+                (ent.offset() + ent.length()) as usize <= utf16_len,
+                "entity out of bounds: offset={}, len={}, total={}",
+                ent.offset(),
+                ent.length(),
+                utf16_len
+            );
+        }
     }
 }

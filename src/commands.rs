@@ -1159,7 +1159,7 @@ async fn handle_traces(runner: &Arc<Runner>, args: &str) -> Result<String> {
         return Ok("<i>No LLM build traces / CoT recorded yet.</i>".into());
     }
     let mut blocks = vec!["🧠 <b>Recent Build Logs &amp; LLM CoT</b>".to_string()];
-    for t in traces.into_iter().take(6) {
+    for t in traces.into_iter().take(4) {
         let icon = if t.status == "ok" { "✅" } else { "❌" };
         let model = t.model.as_deref().unwrap_or("sandbox");
         let eid = t
@@ -1170,13 +1170,13 @@ async fn handle_traces(runner: &Arc<Runner>, args: &str) -> Result<String> {
         if !t.log_text.trim().is_empty() {
             inner.push(format!(
                 "<b>Log:</b>\n{}",
-                escape_html(&truncate_chars(t.log_text.trim(), 500))
+                escape_html(&truncate_chars(t.log_text.trim(), 350))
             ));
         }
         if !t.reasoning_text.trim().is_empty() {
             inner.push(format!(
                 "<b>CoT:</b>\n{}",
-                escape_html(&truncate_chars(t.reasoning_text.trim(), 800))
+                escape_html(&truncate_chars(t.reasoning_text.trim(), 450))
             ));
         }
         blocks.push(format!(
@@ -1248,8 +1248,10 @@ pub fn format_proposal_card(
 }
 
 fn format_traces_expandable(traces: &[BuildTraceRow]) -> Option<String> {
+    let total = traces.len();
+    let recent: Vec<&BuildTraceRow> = traces.iter().take(2).collect();
     let mut lines = Vec::new();
-    for t in traces.iter().rev() {
+    for t in recent.into_iter().rev() {
         let icon = if t.status == "ok" { "✓" } else { "✗" };
         lines.push(format!(
             "{icon} <b>{}</b> ({}ms, {} tok)",
@@ -1260,12 +1262,18 @@ fn format_traces_expandable(traces: &[BuildTraceRow]) -> Option<String> {
         if !t.reasoning_text.trim().is_empty() {
             lines.push(format!(
                 "🧠 {}",
-                escape_html(&truncate_chars(t.reasoning_text.trim(), 500))
+                escape_html(&truncate_chars(t.reasoning_text.trim(), 280))
             ));
         }
         if !t.log_text.trim().is_empty() {
-            lines.push(escape_html(&truncate_chars(t.log_text.trim(), 300)));
+            lines.push(escape_html(&truncate_chars(t.log_text.trim(), 180)));
         }
+    }
+    if total > 2 {
+        lines.push(format!(
+            "… (+{} older trace(s) — use .trace or Web Studio)",
+            total - 2
+        ));
     }
     if lines.is_empty() {
         None
@@ -1391,26 +1399,32 @@ fn format_script_preview(
     if let Some(h) = harness {
         out.push_str(&format!("\n{}", h.format_telegram_block()));
     }
-    if let Some(cot_block) = format_traces_expandable(traces) {
-        out.push_str(&format!("\n{cot_block}"));
-    }
 
     for w in warnings {
         out.push_str(&format!("\n⚠️ <b>{}</b>", escape_html(w)));
-    }
-
-    if include_code {
-        let snippet = truncate_chars(&script.code, 1600);
-        out.push_str(&format!(
-            "\n<blockquote expandable><b>Code:</b>\n<pre>{}</pre></blockquote>",
-            escape_html(&snippet)
-        ));
     }
 
     if script.status == "draft" {
         out.push_str(&format!(
             "\nNext: <code>.approve {}</code> to activate · <code>.dryrun {}</code> · <code>.revise {} &lt;changes&gt;</code>",
             script.id, script.id, script.id
+        ));
+    }
+
+    if let Some(cot_block) = format_traces_expandable(traces) {
+        out.push_str(&format!("\n{cot_block}"));
+    }
+
+    if include_code {
+        let code_budget = if harness.is_some() || !traces.is_empty() {
+            900
+        } else {
+            1400
+        };
+        let snippet = truncate_chars(&script.code, code_budget);
+        out.push_str(&format!(
+            "\n<blockquote expandable><b>Code:</b>\n<pre>{}</pre></blockquote>",
+            escape_html(&snippet)
         ));
     }
     out
