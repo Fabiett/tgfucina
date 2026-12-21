@@ -1,5 +1,6 @@
 use super::{
-    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse, Role,
+    format_reqwest_error, map_http_error, merge_reasoning, send_with_retry, split_think_tags,
+    LlmError, LlmRequest, LlmResponse, Role,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -36,11 +37,17 @@ struct OpenAiResponse {
 #[derive(Deserialize)]
 struct OpenAiChoice {
     message: Option<OpenAiChoiceMessage>,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct OpenAiChoiceMessage {
     content: Option<String>,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,26 +125,67 @@ pub async fn complete(
         return Err(map_http_error(provider_name, model, status, &body));
     }
 
-    let parsed: OpenAiResponse =
+    let mut parsed: OpenAiResponse =
         serde_json::from_str(&body).map_err(|e| LlmError::ProviderError {
             provider: provider_name.to_string(),
             status,
             message: format!("Failed to parse OpenAI-compatible JSON: {e}"),
         })?;
 
-    let text = parsed
-        .choices
-        .into_iter()
-        .next()
-        .and_then(|c| c.message)
-        .and_then(|m| m.content)
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    let (mut text, mut reasoning, mut finish_reason) = extract_choice_parts(&parsed);
+
+    // Thinking/reasoning models (e.g. Hetzner GLM-5.3-Flash, Qwen, DeepSeek) count
+    // `reasoning_tokens` against `max_tokens`. If the model spent the entire token budget
+    // on CoT leaving `content` empty (`finish_reason == "length"`), retry once with a
+    // larger `max_tokens` cap so the final answer fits.
+    if text.is_empty()
+        && (finish_reason.as_deref() == Some("length") || reasoning.is_some())
+        && payload.max_tokens < 16384
+    {
+        let bumped = (payload.max_tokens.saturating_mul(2)).clamp(4096, 16384);
+        tracing::warn!(
+            provider = provider_name,
+            model,
+            old_max_tokens = payload.max_tokens,
+            new_max_tokens = bumped,
+            finish_reason = ?finish_reason,
+            reasoning_chars = reasoning.as_deref().map(str::len).unwrap_or(0),
+            "Model returned empty content after reasoning; retrying with higher max_tokens"
+        );
+        payload.max_tokens = bumped;
+        let retry = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
+        status = retry.0;
+        body = retry.1;
+        if status >= 400 {
+            return Err(map_http_error(provider_name, model, status, &body));
+        }
+        parsed = serde_json::from_str(&body).map_err(|e| LlmError::ProviderError {
+            provider: provider_name.to_string(),
+            status,
+            message: format!("Failed to parse OpenAI-compatible JSON on retry: {e}"),
+        })?;
+        let extracted = extract_choice_parts(&parsed);
+        text = extracted.0;
+        reasoning = merge_reasoning(reasoning, extracted.1);
+        finish_reason = extracted.2;
+    }
 
     if text.is_empty() {
-        return Err(LlmError::EmptyResponse {
+        tracing::warn!(
+            provider = provider_name,
+            model,
+            finish_reason = ?finish_reason,
+            reasoning_chars = reasoning.as_deref().map(str::len).unwrap_or(0),
+            "Provider returned empty content even after retry"
+        );
+        return Err(LlmError::ProviderError {
             provider: provider_name.to_string(),
+            status,
+            message: format!(
+                "model={model} returned empty content (finish_reason={:?}, reasoning_chars={})",
+                finish_reason,
+                reasoning.as_deref().map(str::len).unwrap_or(0)
+            ),
         });
     }
 
@@ -155,10 +203,28 @@ pub async fn complete(
 
     Ok(LlmResponse {
         text,
+        reasoning,
         prompt_tokens,
         completion_tokens,
         total_tokens,
     })
+}
+
+fn extract_choice_parts(parsed: &OpenAiResponse) -> (String, Option<String>, Option<String>) {
+    let Some(choice) = parsed.choices.first() else {
+        return (String::new(), None, None);
+    };
+    let finish_reason = choice.finish_reason.clone();
+    let (raw_content, native_reasoning) = match &choice.message {
+        Some(m) => (
+            m.content.clone().unwrap_or_default(),
+            merge_reasoning(m.reasoning_content.clone(), m.reasoning.clone()),
+        ),
+        None => (String::new(), None),
+    };
+    let (text, inline_think) = split_think_tags(&raw_content);
+    let reasoning = merge_reasoning(native_reasoning, inline_think);
+    (text, reasoning, finish_reason)
 }
 
 async fn send_chat_request(

@@ -1,5 +1,6 @@
 use super::{
-    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse, Role,
+    format_reqwest_error, map_http_error, merge_reasoning, send_with_retry, split_think_tags,
+    LlmError, LlmRequest, LlmResponse, Role,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,8 @@ struct AnthropicBlock {
     kind: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    thinking: String,
 }
 
 #[derive(Deserialize)]
@@ -103,15 +106,24 @@ pub async fn complete(
             message: format!("Failed to parse Anthropic JSON: {e}"),
         })?;
 
-    let text = parsed
-        .content
-        .into_iter()
-        .filter(|b| b.kind == "text")
-        .map(|b| b.text)
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim()
-        .to_string();
+    let mut text_blocks = Vec::new();
+    let mut thinking_blocks = Vec::new();
+    for b in parsed.content {
+        match b.kind.as_str() {
+            "text" if !b.text.trim().is_empty() => text_blocks.push(b.text),
+            "thinking" if !b.thinking.trim().is_empty() => thinking_blocks.push(b.thinking),
+            _ => {}
+        }
+    }
+
+    let raw_text = text_blocks.join("\n");
+    let (text, inline_think) = split_think_tags(&raw_text);
+    let native_thinking = if thinking_blocks.is_empty() {
+        None
+    } else {
+        Some(thinking_blocks.join("\n\n"))
+    };
+    let reasoning = merge_reasoning(native_thinking, inline_think);
 
     if text.is_empty() {
         return Err(LlmError::EmptyResponse {
@@ -130,6 +142,7 @@ pub async fn complete(
 
     Ok(LlmResponse {
         text,
+        reasoning,
         prompt_tokens,
         completion_tokens,
         total_tokens,

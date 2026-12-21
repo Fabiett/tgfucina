@@ -78,6 +78,9 @@ pub struct LlmRequest {
 #[derive(Debug, Clone)]
 pub struct LlmResponse {
     pub text: String,
+    /// Captured chain-of-thought / reasoning trace from native reasoning fields
+    /// (`reasoning_content`, `<think>` blocks, Gemini `thought` parts, Anthropic `thinking` blocks).
+    pub reasoning: Option<String>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
@@ -153,7 +156,7 @@ impl LlmClient {
 
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(90))
+            .timeout(Duration::from_secs(180))
             .user_agent(concat!("tgfucina/", env!("CARGO_PKG_VERSION")));
 
         if force_ipv4 {
@@ -287,6 +290,53 @@ pub(crate) fn format_reqwest_error(err: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
+pub(crate) fn split_think_tags(raw: &str) -> (String, Option<String>) {
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut thoughts = Vec::new();
+    let lower = raw.to_lowercase();
+    let mut cursor = 0usize;
+
+    while let Some(open_rel) = lower[cursor..].find("<think>") {
+        let open_start = cursor + open_rel;
+        cleaned.push_str(&raw[cursor..open_start]);
+        let content_start = open_start + "<think>".len();
+        if let Some(close_rel) = lower[content_start..].find("</think>") {
+            let content_end = content_start + close_rel;
+            let piece = raw[content_start..content_end].trim();
+            if !piece.is_empty() {
+                thoughts.push(piece.to_string());
+            }
+            cursor = content_end + "</think>".len();
+        } else {
+            let piece = raw[content_start..].trim();
+            if !piece.is_empty() {
+                thoughts.push(piece.to_string());
+            }
+            cursor = raw.len();
+            break;
+        }
+    }
+    cleaned.push_str(&raw[cursor..]);
+    let reasoning = if thoughts.is_empty() {
+        None
+    } else {
+        Some(thoughts.join("\n\n"))
+    };
+    (cleaned.trim().to_string(), reasoning)
+}
+
+pub(crate) fn merge_reasoning(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (
+        a.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+        b.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+    ) {
+        (Some(x), Some(y)) if x == y => Some(x),
+        (Some(x), Some(y)) => Some(format!("{x}\n\n{y}")),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
 pub(crate) fn map_http_error(provider: &str, model: &str, status: u16, body: &str) -> LlmError {
     let snippet: String = body.chars().take(280).collect();
     let msg = format!("model={model}: {snippet}");
@@ -344,7 +394,12 @@ mod tests {
             .and(path("/chat/completions"))
             .and(header("authorization", "Bearer hz-secret"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{ "message": { "content": "{\"ok\":true}" } }],
+                "choices": [{
+                    "message": {
+                        "reasoning_content": "Step 1: validate input.\nStep 2: return JSON.",
+                        "content": "<think>Double-checking schema</think>\n{\"ok\":true}"
+                    }
+                }],
                 "usage": { "prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18 }
             })))
             .mount(&server)
@@ -374,6 +429,73 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.text, "{\"ok\":true}");
+        let cot = resp.reasoning.unwrap();
+        assert!(cot.contains("Step 1: validate input."));
+        assert!(cot.contains("Double-checking schema"));
         assert_eq!(resp.total_tokens, 18);
+    }
+
+    #[tokio::test]
+    async fn retries_with_higher_max_tokens_when_reasoning_exhausts_budget() {
+        let server = MockServer::start().await;
+
+        // First call exhausts max_tokens in reasoning and returns null content
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "finish_reason": "length",
+                    "message": {
+                        "content": null,
+                        "reasoning": "Long chain of thought that hit the 1500 token cap..."
+                    }
+                }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 1500, "total_tokens": 1550 }
+            })))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        // Second call with bumped max_tokens succeeds with both reasoning and content
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": "{\"title\":\"Recovered\"}",
+                        "reasoning": "Finished reasoning cleanly."
+                    }
+                }],
+                "usage": { "prompt_tokens": 50, "completion_tokens": 2200, "total_tokens": 2250 }
+            })))
+            .mount(&server)
+            .await;
+
+        let client = LlmClient::new(
+            "hetzner",
+            "zai-org/GLM-5.3-Flash".into(),
+            "hz-secret".into(),
+            Some(server.uri()),
+            false,
+        )
+        .unwrap();
+
+        let resp = client
+            .complete(&LlmRequest {
+                system_prompt: "Return JSON".into(),
+                messages: vec![ChatTurn {
+                    role: Role::User,
+                    content: "propose".into(),
+                }],
+                temperature: 0.3,
+                max_output_tokens: 1500,
+                json_mode: true,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(resp.text, "{\"title\":\"Recovered\"}");
+        assert!(resp.reasoning.unwrap().contains("Finished reasoning cleanly."));
     }
 }

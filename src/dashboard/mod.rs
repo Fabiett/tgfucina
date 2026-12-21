@@ -57,6 +57,8 @@ pub fn build_router(state: Arc<DashboardState>) -> Router {
         .route("/api/scripts/{id}/db", get(api::inspect_script_db))
         .route("/api/scripts/{id}/db/query", post(api::query_script_db))
         .route("/api/scripts/{id}/db/reset", post(api::reset_script_db))
+        .route("/api/traces", get(api::list_build_traces))
+        .route("/api/traces/clear", post(api::clear_build_traces))
         .route("/api/admin/errors", get(api::admin_errors))
         .route("/api/admin/errors/clear", post(api::admin_clear_errors))
         .layer(TraceLayer::new_for_http())

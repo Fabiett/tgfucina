@@ -10,6 +10,7 @@ use std::str::FromStr;
 pub const KV_MAX_KEYS_PER_SCRIPT: i64 = 1000;
 pub const KV_MAX_VALUE_BYTES: usize = 64 * 1024;
 pub const ERROR_LOGS_MAX_ROWS: i64 = 2000;
+pub const BUILD_TRACES_MAX_ROWS: i64 = 1000;
 
 #[derive(Clone)]
 pub struct Db {
@@ -255,6 +256,36 @@ pub struct ErrorLogRow {
     pub script_id: Option<i64>,
     pub chat_id: Option<i64>,
     pub message: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewBuildTrace {
+    pub entity_kind: String,
+    pub entity_id: Option<i64>,
+    pub stage: String,
+    pub status: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub duration_ms: i64,
+    pub tokens: i64,
+    pub reasoning_text: String,
+    pub log_text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct BuildTraceRow {
+    pub id: i64,
+    pub entity_kind: String,
+    pub entity_id: Option<i64>,
+    pub stage: String,
+    pub status: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub duration_ms: i64,
+    pub tokens: i64,
+    pub reasoning_text: String,
+    pub log_text: String,
     pub created_at: String,
 }
 
@@ -1435,6 +1466,112 @@ impl Db {
             }
         };
         Ok(count > 0)
+    }
+
+    // ── Build Logs & LLM CoT Traces ──────────────────────────────────────
+
+    pub async fn record_build_trace(&self, trace: &NewBuildTrace) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            INSERT INTO build_traces (
+                entity_kind, entity_id, stage, status, provider, model,
+                duration_ms, tokens, reasoning_text, log_text, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+            "#,
+        )
+        .bind(&trace.entity_kind)
+        .bind(trace.entity_id)
+        .bind(&trace.stage)
+        .bind(&trace.status)
+        .bind(&trace.provider)
+        .bind(&trace.model)
+        .bind(trace.duration_ms)
+        .bind(trace.tokens)
+        .bind(&trace.reasoning_text)
+        .bind(&trace.log_text)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        let id = res.last_insert_rowid();
+
+        let _ = sqlx::query(
+            r#"
+            DELETE FROM build_traces
+            WHERE id NOT IN (SELECT id FROM build_traces ORDER BY id DESC LIMIT ?1)
+            "#,
+        )
+        .bind(BUILD_TRACES_MAX_ROWS)
+        .execute(&self.pool)
+        .await;
+
+        Ok(id)
+    }
+
+    pub async fn attach_traces_to_entity(
+        &self,
+        trace_ids: &[i64],
+        entity_kind: &str,
+        entity_id: i64,
+    ) -> Result<()> {
+        for &tid in trace_ids {
+            sqlx::query(
+                "UPDATE build_traces SET entity_kind = ?1, entity_id = ?2 WHERE id = ?3",
+            )
+            .bind(entity_kind)
+            .bind(entity_id)
+            .bind(tid)
+            .execute(&self.pool)
+            .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn list_build_traces(
+        &self,
+        entity_kind: Option<&str>,
+        entity_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<BuildTraceRow>> {
+        let lim = limit.clamp(1, 200);
+        let rows = match (entity_kind, entity_id) {
+            (Some(kind), Some(eid)) => {
+                sqlx::query_as::<_, BuildTraceRow>(
+                    "SELECT * FROM build_traces WHERE entity_kind = ?1 AND entity_id = ?2 ORDER BY id DESC LIMIT ?3",
+                )
+                .bind(kind)
+                .bind(eid)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            (Some(kind), None) => {
+                sqlx::query_as::<_, BuildTraceRow>(
+                    "SELECT * FROM build_traces WHERE entity_kind = ?1 ORDER BY id DESC LIMIT ?2",
+                )
+                .bind(kind)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            _ => {
+                sqlx::query_as::<_, BuildTraceRow>(
+                    "SELECT * FROM build_traces ORDER BY id DESC LIMIT ?1",
+                )
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows)
+    }
+
+    pub async fn clear_build_traces(&self) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM build_traces")
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
     }
 }
 

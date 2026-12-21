@@ -1,5 +1,6 @@
 use super::{
-    format_reqwest_error, map_http_error, send_with_retry, LlmError, LlmRequest, LlmResponse, Role,
+    format_reqwest_error, map_http_error, merge_reasoning, send_with_retry, split_think_tags,
+    LlmError, LlmRequest, LlmResponse, Role,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -12,16 +13,22 @@ struct GeminiRequest {
     generation_config: GeminiGenerationConfig,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct GeminiContent {
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
     parts: Vec<GeminiPart>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 struct GeminiPart {
     text: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GeminiThinkingConfig {
+    include_thoughts: bool,
 }
 
 #[derive(Serialize)]
@@ -31,6 +38,8 @@ struct GeminiGenerationConfig {
     max_output_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_config: Option<GeminiThinkingConfig>,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +52,21 @@ struct GeminiResponse {
 
 #[derive(Deserialize)]
 struct GeminiCandidate {
-    content: Option<GeminiContent>,
+    content: Option<GeminiResponseContent>,
+}
+
+#[derive(Deserialize)]
+struct GeminiResponseContent {
+    #[serde(default)]
+    parts: Vec<GeminiResponsePart>,
+}
+
+#[derive(Deserialize)]
+struct GeminiResponsePart {
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    thought: bool,
 }
 
 #[derive(Deserialize)]
@@ -82,7 +105,12 @@ pub async fn complete(
         })
         .collect();
 
-    let payload = GeminiRequest {
+    let model_lower = model.to_lowercase();
+    let supports_thoughts = model_lower.contains("2.5")
+        || model_lower.contains("thinking")
+        || model_lower.contains("gemini-3");
+
+    let mut payload = GeminiRequest {
         system_instruction: if req.system_prompt.trim().is_empty() {
             None
         } else {
@@ -102,6 +130,13 @@ pub async fn complete(
             } else {
                 None
             },
+            thinking_config: if supports_thoughts {
+                Some(GeminiThinkingConfig {
+                    include_thoughts: true,
+                })
+            } else {
+                None
+            },
         },
     };
 
@@ -112,11 +147,29 @@ pub async fn complete(
     })
     .await?;
 
-    let status = resp.status().as_u16();
-    let body = resp
+    let mut status = resp.status().as_u16();
+    let mut body = resp
         .text()
         .await
         .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+
+    if status == 400
+        && payload.generation_config.thinking_config.is_some()
+        && body.to_lowercase().contains("thinking")
+    {
+        payload.generation_config.thinking_config = None;
+        let retry_resp = send_with_retry(|| {
+            http.post(&url)
+                .header("x-goog-api-key", api_key)
+                .json(&payload)
+        })
+        .await?;
+        status = retry_resp.status().as_u16();
+        body = retry_resp
+            .text()
+            .await
+            .map_err(|e| LlmError::Network(format_reqwest_error(&e)))?;
+    }
 
     if status >= 400 {
         return Err(map_http_error("gemini", model, status, &body));
@@ -129,21 +182,35 @@ pub async fn complete(
             message: format!("Failed to parse Gemini JSON: {e}"),
         })?;
 
-    let text = parsed
+    let mut answer_parts = Vec::new();
+    let mut thought_parts = Vec::new();
+    if let Some(parts) = parsed
         .candidates
         .into_iter()
         .next()
         .and_then(|c| c.content)
-        .map(|c| {
-            c.parts
-                .into_iter()
-                .map(|p| p.text)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+        .map(|c| c.parts)
+    {
+        for p in parts {
+            if p.text.trim().is_empty() {
+                continue;
+            }
+            if p.thought {
+                thought_parts.push(p.text);
+            } else {
+                answer_parts.push(p.text);
+            }
+        }
+    }
+
+    let raw_text = answer_parts.join("\n");
+    let (text, inline_think) = split_think_tags(&raw_text);
+    let native_thoughts = if thought_parts.is_empty() {
+        None
+    } else {
+        Some(thought_parts.join("\n\n"))
+    };
+    let reasoning = merge_reasoning(native_thoughts, inline_think);
 
     if text.is_empty() {
         return Err(LlmError::EmptyResponse {
@@ -166,6 +233,7 @@ pub async fn complete(
 
     Ok(LlmResponse {
         text,
+        reasoning,
         prompt_tokens,
         completion_tokens,
         total_tokens,

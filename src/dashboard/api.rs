@@ -233,6 +233,12 @@ pub async fn get_script(
                 .list_script_revisions(id)
                 .await
                 .unwrap_or_default();
+            let traces = state
+                .runner
+                .db
+                .list_build_traces(Some("script"), Some(id), 30)
+                .await
+                .unwrap_or_default();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -240,6 +246,7 @@ pub async fn get_script(
                     "capabilities": script.capabilities(),
                     "warnings": warnings,
                     "revisions": revisions,
+                    "traces": traces,
                 })),
             )
         }
@@ -947,6 +954,44 @@ pub async fn delete_script_kv(
 ) -> impl IntoResponse {
     match state.runner.db.kv_delete(id, &key).await {
         Ok(deleted) => (StatusCode::OK, Json(serde_json::json!({ "deleted": deleted }))),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── Build Logs & LLM CoT Traces ──────────────────────────────────────────
+
+#[derive(Deserialize)]
+pub struct TraceQuery {
+    pub entity_kind: Option<String>,
+    pub entity_id: Option<i64>,
+    #[serde(default = "default_limit")]
+    pub limit: i64,
+}
+
+pub async fn list_build_traces(
+    State(state): State<Arc<DashboardState>>,
+    Query(q): Query<TraceQuery>,
+) -> impl IntoResponse {
+    match state
+        .runner
+        .db
+        .list_build_traces(q.entity_kind.as_deref(), q.entity_id, q.limit)
+        .await
+    {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn clear_build_traces(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.runner.db.clear_build_traces().await {
+        Ok(cleared) => (StatusCode::OK, Json(serde_json::json!({ "cleared": cleared }))),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err.to_string() })),

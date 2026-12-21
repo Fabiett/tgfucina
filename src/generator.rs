@@ -1,6 +1,6 @@
 use crate::db::{
-    Db, FixProposalRow, NewFixProposal, NewLlmUsage, NewProposal, NewScript, ProposalRow,
-    ScriptRow, ScriptUpdate,
+    BuildTraceRow, Db, FixProposalRow, NewBuildTrace, NewFixProposal, NewLlmUsage, NewProposal,
+    NewScript, ProposalRow, ScriptRow, ScriptUpdate,
 };
 use crate::format::{escape_html, truncate_chars};
 use crate::harness::{run_self_test_harness, HarnessReport};
@@ -22,6 +22,7 @@ Before writing ANY JavaScript code, you MUST first propose a clear, concise natu
 
 Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {
+  "reasoning": "Brief step-by-step chain-of-thought explaining your design choices and tradeoffs.",
   "title": "Short readable title (3-6 words)",
   "summary": "2-3 concise sentences explaining in plain language what the script will do.",
   "trigger_kind": "one_shot" | "on_message" | "cron" | "hybrid",
@@ -44,6 +45,7 @@ const GENERATOR_SYSTEM_PROMPT: &str = r#"You are tgfucina, an expert JavaScript 
 
 You MUST reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {
+  "reasoning": "Step-by-step chain-of-thought explaining how you designed or repaired this code and edge cases handled.",
   "name": "short-kebab-slug",
   "description": "One concise sentence describing what this script does.",
   "trigger_kind": "one_shot" | "on_message" | "cron" | "hybrid",
@@ -101,6 +103,7 @@ A sandboxed QuickJS Telegram script exited with an error. Analyze the error, log
 
 Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {
+  "reasoning": "Step-by-step chain-of-thought tracing the error and how your patch resolves it.",
   "diagnosis": "1-2 concise sentences explaining why the script failed.",
   "fix_summary": "1 concise sentence describing what the proposed fix changes.",
   "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"],
@@ -116,6 +119,8 @@ RULES:
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NaturalProposalSpec {
+    #[serde(default)]
+    pub reasoning: Option<String>,
     pub title: String,
     pub summary: String,
     pub trigger_kind: String,
@@ -135,6 +140,8 @@ pub struct NaturalProposalSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratedSpec {
+    #[serde(default)]
+    pub reasoning: Option<String>,
     pub name: String,
     pub description: String,
     pub trigger_kind: String,
@@ -149,6 +156,8 @@ pub struct GeneratedSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosedFixSpec {
+    #[serde(default)]
+    pub reasoning: Option<String>,
     pub diagnosis: String,
     pub fix_summary: String,
     #[serde(default)]
@@ -162,6 +171,7 @@ pub struct GenerateResult {
     pub warnings: Vec<String>,
     pub repaired: bool,
     pub harness: HarnessReport,
+    pub traces: Vec<BuildTraceRow>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -169,6 +179,7 @@ pub struct ProposalResult {
     pub proposal: ProposalRow,
     pub spec: NaturalProposalSpec,
     pub warnings: Vec<String>,
+    pub traces: Vec<BuildTraceRow>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -219,10 +230,18 @@ pub async fn create_script_proposal(
         prompt.trim()
     );
 
-    let spec = call_proposal_llm(db, llm, "script_proposal", None, vec![ChatTurn {
-        role: Role::User,
-        content: user_msg,
-    }])
+    let (spec, trace_ids) = call_proposal_llm(
+        db,
+        llm,
+        "script_proposal",
+        None,
+        "proposal",
+        None,
+        vec![ChatTurn {
+            role: Role::User,
+            content: user_msg,
+        }],
+    )
     .await?;
 
     let caps_set = parse_capabilities(&spec.capabilities)?;
@@ -252,10 +271,19 @@ pub async fn create_script_proposal(
         })
         .await?;
 
+    let _ = db
+        .attach_traces_to_entity(&trace_ids, "proposal", proposal.id)
+        .await;
+    let traces = db
+        .list_build_traces(Some("proposal"), Some(proposal.id), 20)
+        .await
+        .unwrap_or_default();
+
     Ok(ProposalResult {
         proposal,
         spec,
         warnings,
+        traces,
     })
 }
 
@@ -313,7 +341,16 @@ pub async fn steer_script_proposal(
         content: steer_msg,
     });
 
-    let spec = call_proposal_llm(db, llm, "script_proposal_steer", None, turns).await?;
+    let (spec, _trace_ids) = call_proposal_llm(
+        db,
+        llm,
+        "script_proposal_steer",
+        None,
+        "proposal",
+        Some(proposal_id),
+        turns,
+    )
+    .await?;
     let caps_set = parse_capabilities(&spec.capabilities)?;
     let warnings = crate::sandbox::capabilities::capability_warnings(&caps_set);
     let md = format_proposal_markdown(&spec);
@@ -336,10 +373,16 @@ pub async fn steer_script_proposal(
         )
         .await?;
 
+    let traces = db
+        .list_build_traces(Some("proposal"), Some(proposal_id), 20)
+        .await
+        .unwrap_or_default();
+
     Ok(ProposalResult {
         proposal: updated,
         spec,
         warnings,
+        traces,
     })
 }
 
@@ -348,17 +391,22 @@ async fn call_proposal_llm(
     llm: &LlmClient,
     purpose: &str,
     script_id: Option<i64>,
+    entity_kind: &str,
+    entity_id: Option<i64>,
     mut messages: Vec<ChatTurn>,
-) -> Result<NaturalProposalSpec> {
+) -> Result<(NaturalProposalSpec, Vec<i64>)> {
+    let mut trace_ids = Vec::new();
     for attempt in 0..2 {
         let req = LlmRequest {
             system_prompt: PROPOSAL_SYSTEM_PROMPT.to_string(),
             messages: messages.clone(),
             temperature: 0.3,
-            max_output_tokens: 1500,
+            max_output_tokens: 4096,
             json_mode: true,
         };
+        let started = Instant::now();
         let resp = complete_and_record_llm(db, llm, purpose, script_id, &req).await?;
+        let duration_ms = started.elapsed().as_millis() as i64;
         let cleaned = extract_json_object(&resp.text);
         match serde_json::from_str::<NaturalProposalSpec>(cleaned) {
             Ok(mut spec) => {
@@ -369,7 +417,25 @@ async fn call_proposal_llm(
                 ) {
                     spec.trigger_kind = "one_shot".into();
                 }
+                let cot = combine_cot(resp.reasoning.as_deref(), spec.reasoning.as_deref());
                 if let Err(cap_err) = parse_capabilities(&spec.capabilities) {
+                    if let Ok(tid) = db
+                        .record_build_trace(&NewBuildTrace {
+                            entity_kind: entity_kind.into(),
+                            entity_id,
+                            stage: format!("{purpose}_attempt_{}", attempt + 1),
+                            status: "error".into(),
+                            provider: Some(llm.provider_name().into()),
+                            model: Some(llm.model_name().into()),
+                            duration_ms,
+                            tokens: resp.total_tokens as i64,
+                            reasoning_text: cot,
+                            log_text: format!("Capability validation failed: {cap_err}"),
+                        })
+                        .await
+                    {
+                        trace_ids.push(tid);
+                    }
                     if attempt == 1 {
                         return Err(cap_err);
                     }
@@ -385,9 +451,46 @@ async fn call_proposal_llm(
                     });
                     continue;
                 }
-                return Ok(spec);
+                if let Ok(tid) = db
+                    .record_build_trace(&NewBuildTrace {
+                        entity_kind: entity_kind.into(),
+                        entity_id,
+                        stage: format!("{purpose}_attempt_{}", attempt + 1),
+                        status: "ok".into(),
+                        provider: Some(llm.provider_name().into()),
+                        model: Some(llm.model_name().into()),
+                        duration_ms,
+                        tokens: resp.total_tokens as i64,
+                        reasoning_text: cot,
+                        log_text: format!(
+                            "Proposed '{}' (trigger={}, caps={:?})",
+                            spec.title, spec.trigger_kind, spec.capabilities
+                        ),
+                    })
+                    .await
+                {
+                    trace_ids.push(tid);
+                }
+                return Ok((spec, trace_ids));
             }
             Err(err) => {
+                if let Ok(tid) = db
+                    .record_build_trace(&NewBuildTrace {
+                        entity_kind: entity_kind.into(),
+                        entity_id,
+                        stage: format!("{purpose}_attempt_{}", attempt + 1),
+                        status: "error".into(),
+                        provider: Some(llm.provider_name().into()),
+                        model: Some(llm.model_name().into()),
+                        duration_ms,
+                        tokens: resp.total_tokens as i64,
+                        reasoning_text: resp.reasoning.clone().unwrap_or_default(),
+                        log_text: format!("Proposal JSON parse failed: {err}"),
+                    })
+                    .await
+                {
+                    trace_ids.push(tid);
+                }
                 if attempt == 1 {
                     return Err(anyhow!("LLM returned invalid proposal JSON: {err}"));
                 }
@@ -478,6 +581,8 @@ pub async fn implement_proposal(
         llm,
         live_tg,
         "script_generate",
+        "proposal",
+        Some(proposal_id),
         None,
         proposal.chat_id,
         proposal.thread_id,
@@ -488,7 +593,7 @@ pub async fn implement_proposal(
     )
     .await;
 
-    let (spec, harness) = match res {
+    let (spec, harness, trace_ids) = match res {
         Ok(ok) => ok,
         Err(err) => {
             let _ = db.set_proposal_status(proposal_id, "pending").await;
@@ -527,12 +632,20 @@ pub async fn implement_proposal(
         )
         .await;
     let _ = db.mark_proposal_implemented(proposal_id, script.id).await;
+    let _ = db
+        .attach_traces_to_entity(&trace_ids, "script", script.id)
+        .await;
+    let traces = db
+        .list_build_traces(Some("script"), Some(script.id), 30)
+        .await
+        .unwrap_or_default();
 
     Ok(GenerateResult {
         script,
         warnings,
         repaired: harness.repaired,
         harness,
+        traces,
     })
 }
 
@@ -551,11 +664,13 @@ pub async fn generate_new_script(
     let scope_desc = format_scope_context(db, chat_id, thread_id).await?;
     let user_msg = format!("{scope_desc}\n\nUser instruction:\n{prompt}");
 
-    let (spec, harness) = synthesize_and_verify_with_harness(
+    let (spec, harness, trace_ids) = synthesize_and_verify_with_harness(
         db,
         llm,
         live_tg,
         "script_generate",
+        "script",
+        None,
         None,
         chat_id,
         thread_id,
@@ -596,12 +711,20 @@ pub async fn generate_new_script(
             report_json.as_deref(),
         )
         .await;
+    let _ = db
+        .attach_traces_to_entity(&trace_ids, "script", script.id)
+        .await;
+    let traces = db
+        .list_build_traces(Some("script"), Some(script.id), 30)
+        .await
+        .unwrap_or_default();
 
     Ok(GenerateResult {
         script,
         warnings,
         repaired: harness.repaired,
         harness,
+        traces,
     })
 }
 
@@ -651,11 +774,13 @@ pub async fn revise_existing_script(
         inst = instruction
     );
 
-    let (spec, harness) = synthesize_and_verify_with_harness(
+    let (spec, harness, _trace_ids) = synthesize_and_verify_with_harness(
         db,
         llm,
         live_tg,
         "script_revise",
+        "script",
+        Some(script_id),
         Some(script_id),
         existing.chat_id,
         existing.thread_id,
@@ -693,23 +818,32 @@ pub async fn revise_existing_script(
         )
         .await?;
 
+    let traces = db
+        .list_build_traces(Some("script"), Some(script_id), 30)
+        .await
+        .unwrap_or_default();
+
     Ok(GenerateResult {
         script,
         warnings,
         repaired: harness.repaired,
         harness,
+        traces,
     })
 }
 
 /// Core self-coding, self-testing, and self-correcting harness loop:
 /// Generates JS -> validates schema/syntax -> executes synthetic empty & fixture tests
 /// + read-only dry-run -> automatically feeds any failure back to the LLM to self-correct.
+/// Persists live LLM CoT and detailed harness logs to `build_traces` at every step.
 #[allow(clippy::too_many_arguments)]
 async fn synthesize_and_verify_with_harness(
     db: &Db,
     llm: &LlmClient,
     live_tg: Option<Arc<dyn TgGateway>>,
     purpose: &str,
+    entity_kind: &str,
+    entity_id: Option<i64>,
     script_id: Option<i64>,
     chat_id: i64,
     thread_id: Option<i64>,
@@ -717,27 +851,85 @@ async fn synthesize_and_verify_with_harness(
     user_prompt: String,
     limits: &SandboxLimits,
     max_attempts: usize,
-) -> Result<(GeneratedSpec, HarnessReport)> {
+) -> Result<(GeneratedSpec, HarnessReport, Vec<i64>)> {
     let attempts_cap = max_attempts.clamp(1, 6);
     let mut messages = vec![ChatTurn {
         role: Role::User,
         content: user_prompt,
     }];
+    let mut trace_ids = Vec::new();
 
     for attempt in 1..=attempts_cap {
         let req = LlmRequest {
             system_prompt: GENERATOR_SYSTEM_PROMPT.to_string(),
             messages: messages.clone(),
             temperature: 0.2,
-            max_output_tokens: 4096,
+            max_output_tokens: 8192,
             json_mode: true,
         };
 
+        let synth_stage = if attempt == 1 {
+            format!("synthesize_attempt_{attempt}")
+        } else {
+            format!("self_repair_attempt_{attempt}")
+        };
+        let llm_started = Instant::now();
         let resp = complete_and_record_llm(db, llm, purpose, script_id, &req).await?;
+        let llm_ms = llm_started.elapsed().as_millis() as i64;
 
         let spec = match parse_and_validate_spec(&resp.text).await {
-            Ok(s) => s,
+            Ok(s) => {
+                let cot = combine_cot(resp.reasoning.as_deref(), s.reasoning.as_deref());
+                tracing::info!(
+                    stage = %synth_stage,
+                    script_name = %s.name,
+                    tokens = resp.total_tokens,
+                    cot_chars = cot.len(),
+                    "Synthesized candidate script"
+                );
+                if let Ok(tid) = db
+                    .record_build_trace(&NewBuildTrace {
+                        entity_kind: entity_kind.into(),
+                        entity_id,
+                        stage: synth_stage,
+                        status: "ok".into(),
+                        provider: Some(llm.provider_name().into()),
+                        model: Some(llm.model_name().into()),
+                        duration_ms: llm_ms,
+                        tokens: resp.total_tokens as i64,
+                        reasoning_text: cot,
+                        log_text: format!(
+                            "Generated '{}' (trigger={}, caps={:?}, {} lines of JS) — static check OK",
+                            s.name,
+                            s.trigger_kind,
+                            s.capabilities,
+                            s.code.lines().count()
+                        ),
+                    })
+                    .await
+                {
+                    trace_ids.push(tid);
+                }
+                s
+            }
             Err(validation_err) => {
+                if let Ok(tid) = db
+                    .record_build_trace(&NewBuildTrace {
+                        entity_kind: entity_kind.into(),
+                        entity_id,
+                        stage: synth_stage,
+                        status: "error".into(),
+                        provider: Some(llm.provider_name().into()),
+                        model: Some(llm.model_name().into()),
+                        duration_ms: llm_ms,
+                        tokens: resp.total_tokens as i64,
+                        reasoning_text: resp.reasoning.clone().unwrap_or_default(),
+                        log_text: format!("Static validation failed:\n{validation_err}"),
+                    })
+                    .await
+                {
+                    trace_ids.push(tid);
+                }
                 if attempt == attempts_cap {
                     return Err(validation_err
                         .context("Generated script failed static validation after self-repair"));
@@ -776,7 +968,8 @@ async fn synthesize_and_verify_with_harness(
             trigger_kind: spec.trigger_kind.clone(),
             cron_expr: spec.cron_expr.clone(),
             match_regex: spec.match_regex.clone(),
-            capabilities_json: serde_json::to_string(&spec.capabilities).unwrap_or_else(|_| "[]".into()),
+            capabilities_json: serde_json::to_string(&spec.capabilities)
+                .unwrap_or_else(|_| "[]".into()),
             max_writes_per_run: max_writes as i64,
             consecutive_errors: 0,
             last_run_at: None,
@@ -785,13 +978,34 @@ async fn synthesize_and_verify_with_harness(
             updated_at: now,
         };
 
+        let harness_started = Instant::now();
         let mut report =
             run_self_test_harness(&candidate, live_tg.clone(), db, llm, limits).await;
         report.attempts = attempt;
         report.repaired = attempt > 1;
+        let harness_ms = harness_started.elapsed().as_millis() as i64;
+
+        let harness_log = format_harness_trace_log(&report);
+        if let Ok(tid) = db
+            .record_build_trace(&NewBuildTrace {
+                entity_kind: entity_kind.into(),
+                entity_id,
+                stage: format!("harness_attempt_{attempt}"),
+                status: if report.passed { "ok" } else { "error" }.into(),
+                provider: None,
+                model: None,
+                duration_ms: harness_ms,
+                tokens: 0,
+                reasoning_text: String::new(),
+                log_text: harness_log,
+            })
+            .await
+        {
+            trace_ids.push(tid);
+        }
 
         if report.passed {
-            return Ok((spec, report));
+            return Ok((spec, report, trace_ids));
         }
 
         let failure_details = report.failure_feedback();
@@ -801,7 +1015,7 @@ async fn synthesize_and_verify_with_harness(
                 failures = %failure_details,
                 "Self-test harness exhausted max attempts; returning draft with failure report"
             );
-            return Ok((spec, report));
+            return Ok((spec, report, trace_ids));
         }
 
         tracing::warn!(
@@ -852,11 +1066,13 @@ pub async fn diagnose_error_and_propose_fix(
         code = script.code,
     );
 
-    let spec = call_fix_diagnosis_llm(
+    let (spec, trace_ids) = call_fix_diagnosis_llm(
         db,
         llm,
         "error_diagnose",
         Some(script.id),
+        "fix",
+        None,
         &script.trigger_kind,
         vec![ChatTurn {
             role: Role::User,
@@ -879,20 +1095,24 @@ pub async fn diagnose_error_and_propose_fix(
         },
     ])?;
 
-    db.create_fix_proposal(&NewFixProposal {
-        script_id: script.id,
-        run_id,
-        from_version: script.version,
-        chat_id: script.chat_id,
-        thread_id: script.thread_id,
-        error_summary: truncate_chars(error_text, 400),
-        diagnosis_text: spec.diagnosis.trim().to_string(),
-        fix_summary: spec.fix_summary.trim().to_string(),
-        proposed_code: spec.code,
-        proposed_capabilities: canonical_caps,
-        steering_history_json: history,
-    })
-    .await
+    let row = db
+        .create_fix_proposal(&NewFixProposal {
+            script_id: script.id,
+            run_id,
+            from_version: script.version,
+            chat_id: script.chat_id,
+            thread_id: script.thread_id,
+            error_summary: truncate_chars(error_text, 400),
+            diagnosis_text: spec.diagnosis.trim().to_string(),
+            fix_summary: spec.fix_summary.trim().to_string(),
+            proposed_code: spec.code,
+            proposed_capabilities: canonical_caps,
+            steering_history_json: history,
+        })
+        .await?;
+
+    let _ = db.attach_traces_to_entity(&trace_ids, "fix", row.id).await;
+    Ok(row)
 }
 
 pub async fn steer_fix_proposal(
@@ -934,11 +1154,13 @@ pub async fn steer_fix_proposal(
         ),
     });
 
-    let spec = call_fix_diagnosis_llm(
+    let (spec, _trace_ids) = call_fix_diagnosis_llm(
         db,
         llm,
         "error_diagnose_steer",
         Some(script.id),
+        "fix",
+        Some(fix_id),
         &script.trigger_kind,
         turns,
     )
@@ -1013,10 +1235,25 @@ pub async fn accept_and_apply_fix_proposal(
         candidate.capabilities_json =
             serde_json::to_string(&current_caps).unwrap_or_else(|_| "[]".into());
 
+        let h_started = Instant::now();
         let mut report =
             run_self_test_harness(&candidate, live_tg.clone(), db, llm, limits).await;
         report.attempts = attempt;
         report.repaired = attempt > 1;
+        let _ = db
+            .record_build_trace(&NewBuildTrace {
+                entity_kind: "fix".into(),
+                entity_id: Some(fix_id),
+                stage: format!("fix_harness_attempt_{attempt}"),
+                status: if report.passed { "ok" } else { "error" }.into(),
+                provider: None,
+                model: None,
+                duration_ms: h_started.elapsed().as_millis() as i64,
+                tokens: 0,
+                reasoning_text: String::new(),
+                log_text: format_harness_trace_log(&report),
+            })
+            .await;
 
         if report.passed || attempt == attempts_cap {
             final_report = Some(report);
@@ -1036,11 +1273,13 @@ pub async fn accept_and_apply_fix_proposal(
                 "The proposed fix failed automated sandbox testing:\n{failure_details}\nReturn a corrected JSON object with diagnosis, fix_summary, capabilities, and code."
             ),
         });
-        let repaired = call_fix_diagnosis_llm(
+        let (repaired, _tids) = call_fix_diagnosis_llm(
             db,
             llm,
             "error_fix_repair",
             Some(script.id),
+            "fix",
+            Some(fix_id),
             &script.trigger_kind,
             repair_turns.clone(),
         )
@@ -1089,36 +1328,65 @@ pub async fn accept_and_apply_fix_proposal(
         .await?;
 
     let _ = db.set_fix_proposal_status(fix_id, "accepted").await;
+    let traces = db
+        .list_build_traces(Some("fix"), Some(fix_id), 20)
+        .await
+        .unwrap_or_default();
 
     Ok(GenerateResult {
         script: updated_script,
         warnings,
         repaired: harness.repaired,
         harness,
+        traces,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn call_fix_diagnosis_llm(
     db: &Db,
     llm: &LlmClient,
     purpose: &str,
     script_id: Option<i64>,
+    entity_kind: &str,
+    entity_id: Option<i64>,
     trigger_kind: &str,
     mut messages: Vec<ChatTurn>,
-) -> Result<DiagnosedFixSpec> {
+) -> Result<(DiagnosedFixSpec, Vec<i64>)> {
+    let mut trace_ids = Vec::new();
     for attempt in 0..2 {
         let req = LlmRequest {
             system_prompt: ERROR_DIAGNOSIS_SYSTEM_PROMPT.to_string(),
             messages: messages.clone(),
             temperature: 0.2,
-            max_output_tokens: 4096,
+            max_output_tokens: 8192,
             json_mode: true,
         };
+        let started = Instant::now();
         let resp = complete_and_record_llm(db, llm, purpose, script_id, &req).await?;
+        let duration_ms = started.elapsed().as_millis() as i64;
         let cleaned = extract_json_object(&resp.text);
         match serde_json::from_str::<DiagnosedFixSpec>(cleaned) {
             Ok(spec) => {
+                let cot = combine_cot(resp.reasoning.as_deref(), spec.reasoning.as_deref());
                 if let Err(err) = parse_capabilities(&spec.capabilities) {
+                    if let Ok(tid) = db
+                        .record_build_trace(&NewBuildTrace {
+                            entity_kind: entity_kind.into(),
+                            entity_id,
+                            stage: format!("{purpose}_attempt_{}", attempt + 1),
+                            status: "error".into(),
+                            provider: Some(llm.provider_name().into()),
+                            model: Some(llm.model_name().into()),
+                            duration_ms,
+                            tokens: resp.total_tokens as i64,
+                            reasoning_text: cot,
+                            log_text: format!("Fix capability validation failed: {err}"),
+                        })
+                        .await
+                    {
+                        trace_ids.push(tid);
+                    }
                     if attempt == 1 {
                         return Err(err);
                     }
@@ -1133,6 +1401,23 @@ async fn call_fix_diagnosis_llm(
                     continue;
                 }
                 if let Err(err) = validate_script(&spec.code, trigger_kind).await {
+                    if let Ok(tid) = db
+                        .record_build_trace(&NewBuildTrace {
+                            entity_kind: entity_kind.into(),
+                            entity_id,
+                            stage: format!("{purpose}_attempt_{}", attempt + 1),
+                            status: "error".into(),
+                            provider: Some(llm.provider_name().into()),
+                            model: Some(llm.model_name().into()),
+                            duration_ms,
+                            tokens: resp.total_tokens as i64,
+                            reasoning_text: cot,
+                            log_text: format!("Fix JS syntax validation failed: {err}"),
+                        })
+                        .await
+                    {
+                        trace_ids.push(tid);
+                    }
                     if attempt == 1 {
                         return Err(err);
                     }
@@ -1148,9 +1433,43 @@ async fn call_fix_diagnosis_llm(
                     });
                     continue;
                 }
-                return Ok(spec);
+                if let Ok(tid) = db
+                    .record_build_trace(&NewBuildTrace {
+                        entity_kind: entity_kind.into(),
+                        entity_id,
+                        stage: format!("{purpose}_attempt_{}", attempt + 1),
+                        status: "ok".into(),
+                        provider: Some(llm.provider_name().into()),
+                        model: Some(llm.model_name().into()),
+                        duration_ms,
+                        tokens: resp.total_tokens as i64,
+                        reasoning_text: cot,
+                        log_text: format!("Diagnosis: {}\nFix: {}", spec.diagnosis, spec.fix_summary),
+                    })
+                    .await
+                {
+                    trace_ids.push(tid);
+                }
+                return Ok((spec, trace_ids));
             }
             Err(err) => {
+                if let Ok(tid) = db
+                    .record_build_trace(&NewBuildTrace {
+                        entity_kind: entity_kind.into(),
+                        entity_id,
+                        stage: format!("{purpose}_attempt_{}", attempt + 1),
+                        status: "error".into(),
+                        provider: Some(llm.provider_name().into()),
+                        model: Some(llm.model_name().into()),
+                        duration_ms,
+                        tokens: resp.total_tokens as i64,
+                        reasoning_text: resp.reasoning.clone().unwrap_or_default(),
+                        log_text: format!("Fix JSON parse failed: {err}"),
+                    })
+                    .await
+                {
+                    trace_ids.push(tid);
+                }
                 if attempt == 1 {
                     return Err(anyhow!("LLM did not return valid fix JSON: {err}"));
                 }
@@ -1166,6 +1485,37 @@ async fn call_fix_diagnosis_llm(
         }
     }
     unreachable!()
+}
+
+fn combine_cot(native: Option<&str>, json_reasoning: Option<&str>) -> String {
+    match (
+        native.map(str::trim).filter(|s| !s.is_empty()),
+        json_reasoning.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(a), Some(b)) if a == b => a.to_string(),
+        (Some(a), Some(b)) => format!("[Model CoT]\n{a}\n\n[Summary]\n{b}"),
+        (Some(a), None) => a.to_string(),
+        (None, Some(b)) => b.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+fn format_harness_trace_log(report: &HarnessReport) -> String {
+    let mut lines = Vec::new();
+    for c in &report.checks {
+        let tag = if c.ok { "PASS" } else { "FAIL" };
+        lines.push(format!("[{tag}] {} ({}ms): {}", c.name, c.duration_ms, c.summary));
+        if let Some(ref e) = c.error {
+            lines.push(format!("  Error: {e}"));
+        }
+        if !c.logs.trim().is_empty() {
+            lines.push(format!("  Sandbox logs:\n{}", truncate_chars(c.logs.trim(), 600)));
+        }
+        for act in &c.simulated_actions {
+            lines.push(format!("  Action [{}]: {}", act.action, act.summary));
+        }
+    }
+    lines.join("\n")
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -1453,7 +1803,9 @@ mod tests {
         let good_js = serde_json::json!({
             "choices": [{
                 "message": {
+                    "reasoning_content": "Empty chat caused msgs[0] to be undefined; guarding msgs.length and escaping names.",
                     "content": serde_json::json!({
+                        "reasoning": "Added empty guard and CREATE TABLE IF NOT EXISTS.",
                         "name": "score-tracker",
                         "description": "Tracks top 5 scores",
                         "trigger_kind": "one_shot",
@@ -1511,6 +1863,11 @@ mod tests {
         assert_eq!(built.harness.attempts, 2);
         assert_eq!(built.script.status, "draft");
         assert_eq!(built.script.version, 1);
+        assert!(built.traces.len() >= 4, "expected synth + harness traces for both attempts");
+        assert!(built
+            .traces
+            .iter()
+            .any(|t| t.reasoning_text.contains("Empty chat caused msgs[0]")));
     }
 
     #[tokio::test]

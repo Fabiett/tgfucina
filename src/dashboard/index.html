@@ -151,6 +151,9 @@
   <button class="tab-btn" data-tab="fixes" onclick="switchTab('fixes')">
     🛠️ Fix Inbox <span class="cnt" id="cntFixes">0</span>
   </button>
+  <button class="tab-btn" data-tab="traces" onclick="switchTab('traces')">
+    🧠 Build Logs &amp; CoT <span class="cnt" id="cntTraces">0</span>
+  </button>
   <button class="tab-btn" data-tab="db" onclick="switchTab('db')">
     🗄️ Sandbox DB &amp; Logs
   </button>
@@ -202,6 +205,13 @@
 
       <div>
         <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+            <h2 style="margin:0">🧠 Live Build Logs &amp; LLM CoT</h2>
+            <span class="pill" id="liveTraceBadge">Idle</span>
+          </div>
+          <div id="liveTracesBox"><p class="muted">When proposing, steering, or building a script, live LLM reasoning (CoT) and harness test logs stream here automatically.</p></div>
+        </div>
+        <div class="card">
           <h2>2. Proposals &amp; Harness Results</h2>
           <div id="harnessResultBox" style="display:none"></div>
           <div id="proposalsList"><p class="muted">No proposals yet.</p></div>
@@ -229,6 +239,23 @@
       <h2>🛠️ Runtime Error Diagnosis &amp; Proposed Fixes</h2>
       <p class="muted">When a script exits with an error, <code>tgfucina</code> prints a concise expandable error in the group and asks the LLM to diagnose and propose a fix. Accepting a fix runs the self-test harness and saves a new version (<code>vN+1</code>).</p>
       <div id="fixesList"><p class="muted">No runtime fix proposals yet.</p></div>
+    </div>
+  </section>
+
+  <!-- TAB 3.5: BUILD LOGS & LLM CoT -->
+  <section id="tab-traces" class="tab-pane">
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <div>
+          <h2 style="margin:0">🧠 LLM Chain-of-Thought (CoT) &amp; Build Harness Logs</h2>
+          <p class="muted" style="margin:4px 0 0">Captures native model thinking (<code>reasoning_content</code>, <code>&lt;think&gt;</code>, Gemini thoughts, Anthropic thinking), structured design rationale, and every self-test harness attempt.</p>
+        </div>
+        <div class="row">
+          <button onclick="loadTraces()">↻ Reload</button>
+          <button class="danger" onclick="clearTraces()">Clear Traces</button>
+        </div>
+      </div>
+      <div id="allTracesBox"><p class="muted">No build traces recorded yet.</p></div>
     </div>
   </section>
 
@@ -268,7 +295,72 @@
 </main>
 
 <script>
-let state = { chats: [], scripts: [], proposals: [], fixes: [], selectedScriptId: null };
+let state = { chats: [], scripts: [], proposals: [], fixes: [], traces: [], selectedScriptId: null };
+let tracePollTimer = null;
+
+function startLiveTracePoll(label) {
+  const badge = document.getElementById('liveTraceBadge');
+  if (badge) { badge.className = 'pill warn'; badge.textContent = '● ' + label; }
+  if (tracePollTimer) clearInterval(tracePollTimer);
+  loadTraces();
+  tracePollTimer = setInterval(() => loadTraces(), 1200);
+}
+
+function stopLiveTracePoll() {
+  if (tracePollTimer) { clearInterval(tracePollTimer); tracePollTimer = null; }
+  const badge = document.getElementById('liveTraceBadge');
+  if (badge) { badge.className = 'pill ok'; badge.textContent = 'Idle'; }
+  loadTraces();
+}
+
+function renderTraceCard(t, openCot = false) {
+  const cls = t.status === 'ok' ? 'ok' : 'err';
+  const model = t.model ? `${t.provider || ''}/${t.model}` : 'sandbox-harness';
+  const eid = t.entity_id != null ? `#${t.entity_id}` : '';
+  return `
+    <div class="card" style="background:var(--bg);padding:10px 12px;margin-bottom:8px">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <span class="pill ${cls}">${esc(t.stage)}</span>
+          <span class="muted" style="margin-left:6px">${esc(t.entity_kind)} ${esc(eid)} · <code>${esc(model)}</code></span>
+        </div>
+        <span class="muted">${t.duration_ms}ms${t.tokens ? ` · ${t.tokens} tok` : ''} · ${esc(t.created_at)}</span>
+      </div>
+      ${t.log_text ? `<pre style="margin-top:6px;white-space:pre-wrap">${esc(t.log_text)}</pre>` : ''}
+      ${t.reasoning_text ? `
+        <details ${openCot ? 'open' : ''}>
+          <summary>🧠 LLM Chain-of-Thought (CoT) — ${t.reasoning_text.length} chars</summary>
+          <pre style="white-space:pre-wrap;color:#cbd5e1">${esc(t.reasoning_text)}</pre>
+        </details>
+      ` : ''}
+    </div>
+  `;
+}
+
+async function loadTraces() {
+  try {
+    const traces = await api('/api/traces?limit=40');
+    state.traces = traces;
+    document.getElementById('cntTraces').textContent = traces.length;
+    const liveBox = document.getElementById('liveTracesBox');
+    if (liveBox) {
+      liveBox.innerHTML = traces.length
+        ? traces.slice(0, 5).map((t, i) => renderTraceCard(t, i === 0)).join('')
+        : '<p class="muted">No build traces yet.</p>';
+    }
+    const allBox = document.getElementById('allTracesBox');
+    if (allBox) {
+      allBox.innerHTML = traces.length
+        ? traces.map((t, i) => renderTraceCard(t, i === 0)).join('')
+        : '<p class="muted">No build traces recorded yet.</p>';
+    }
+  } catch (_) {}
+}
+
+async function clearTraces() {
+  try { await api('/api/traces/clear', { method: 'POST' }); loadTraces(); }
+  catch (e) { showToast(esc(e.message), 'err'); }
+}
 
 function esc(s) {
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
@@ -286,6 +378,7 @@ function switchTab(name) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
   if (name === 'db') { loadSandboxDb(); loadErrors(); }
+  if (name === 'traces') { loadTraces(); }
 }
 
 async function api(url, opts = {}) {
@@ -318,6 +411,7 @@ async function refreshAll() {
     renderScriptsList();
     renderFixes();
     renderDbSelector();
+    loadTraces();
     if (state.selectedScriptId) await selectScript(state.selectedScriptId);
   } catch (e) {
     showToast('Refresh failed: ' + esc(e.message), 'err');
@@ -411,6 +505,7 @@ async function createProposal() {
   if (!chatId || !prompt) return showToast('Select a chat and enter an instruction.', 'warn');
   const btn = document.getElementById('btnPropose');
   btn.disabled = true; btn.textContent = 'Thinking…';
+  startLiveTracePoll('Proposing…');
   try {
     const res = await api('/api/proposals', {
       method: 'POST',
@@ -427,6 +522,7 @@ async function createProposal() {
   } catch (e) {
     showToast(esc(e.message), 'err');
   } finally {
+    stopLiveTracePoll();
     btn.disabled = false; btn.textContent = '📋 Create Proposal';
   }
 }
@@ -462,16 +558,19 @@ function renderProposals() {
 async function steerProposal(id) {
   const feedback = document.getElementById('steer-' + id)?.value.trim();
   if (!feedback) return showToast('Enter steering feedback first.', 'warn');
+  startLiveTracePoll(`Steering #P${id}…`);
   try {
     await api(`/api/proposals/${id}/steer`, { method: 'POST', body: JSON.stringify({ feedback }) });
     showToast(`Proposal #P${id} updated.`, 'ok');
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
+  finally { stopLiveTracePoll(); }
 }
 
 async function confirmProposal(id) {
   const btn = document.getElementById('confirmBtn-' + id);
   if (btn) { btn.disabled = true; btn.textContent = 'Building & Self-Testing…'; }
+  startLiveTracePoll(`Building & testing #P${id}…`);
   try {
     const res = await api(`/api/proposals/${id}/confirm`, { method: 'POST' });
     renderHarnessReport(res);
@@ -480,6 +579,7 @@ async function confirmProposal(id) {
   } catch (e) {
     showToast(esc(e.message), 'err');
   } finally {
+    stopLiveTracePoll();
     if (btn) { btn.disabled = false; btn.textContent = '✅ Confirm, Build & Self-Test'; }
   }
 }
@@ -553,6 +653,7 @@ async function selectScript(id) {
     const caps = detail.capabilities || [];
     const allCaps = ['read_history', 'send_message', 'react', 'kv_storage', 'db_storage', 'llm_call'];
     const revs = detail.revisions || [];
+    const traces = detail.traces || [];
 
     document.getElementById('scriptDetail').innerHTML = `
       <div class="row" style="justify-content:space-between">
@@ -602,6 +703,13 @@ async function selectScript(id) {
             <pre>${esc(r.code)}</pre>
           </details>
         `).join('')}
+      </details>
+
+      <details style="margin-top:10px">
+        <summary>🧠 LLM CoT &amp; Build Logs (${traces.length} traces)</summary>
+        <div style="margin-top:8px">
+          ${traces.length ? traces.map(t => renderTraceCard(t, false)).join('') : '<p class="muted">No build traces recorded for this script.</p>'}
+        </div>
       </details>
 
       <details style="margin-top:10px" open>

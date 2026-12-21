@@ -1,4 +1,4 @@
-use crate::db::{FixProposalRow, ProposalRow, ScriptRow};
+use crate::db::{BuildTraceRow, FixProposalRow, ProposalRow, ScriptRow};
 use crate::format::{escape_html, is_branded_bot_message, truncate_chars};
 use crate::generator::{
     accept_and_apply_fix_proposal, create_script_proposal, implement_proposal,
@@ -53,6 +53,8 @@ pub fn is_known_command(text: &str) -> bool {
             | ".versions"
             | ".rollback"
             | ".logs"
+            | ".trace"
+            | ".traces"
             | ".errors"
             | ".restart"
     )
@@ -244,6 +246,10 @@ pub async fn handle_command(
             let reply = handle_logs(runner, args).await?;
             send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
+        ".trace" | ".traces" => {
+            let reply = handle_traces(runner, args).await?;
+            send_context_reply(runner, msg, self_user_id, &reply).await?;
+        }
         ".errors" => {
             let reply = handle_errors(runner).await?;
             send_context_reply(runner, msg, self_user_id, &reply).await?;
@@ -275,7 +281,7 @@ fn render_help(runner: &Arc<Runner>) -> String {
         • <code>.fix [id]</code> · <code>.steerfix [id] &lt;hint&gt;</code> · <code>.dismiss [id]</code> — Handle runtime error fixes (versioned)\n\
         • <code>.revise &lt;id&gt; &lt;changes&gt;</code> · <code>.versions &lt;id&gt;</code> · <code>.rollback &lt;id&gt; &lt;ver&gt;</code>\n\
         • <code>.scripts</code> · <code>.show &lt;id&gt;</code> · <code>.pause &lt;id&gt;</code> · <code>.delete &lt;id&gt;</code>\n\
-        • <code>.chats [filter]</code> · <code>.topics [chat_id]</code> · <code>.logs &lt;id&gt;</code> · <code>.status</code> · <code>.errors</code>{url}"
+        • <code>.chats [filter]</code> · <code>.topics [chat_id]</code> · <code>.logs &lt;id&gt;</code> · <code>.trace [script_id]</code> · <code>.status</code> · <code>.errors</code>{url}"
     )
 }
 
@@ -416,7 +422,7 @@ async fn handle_propose(
     )
     .await?;
 
-    let card = format_proposal_card(&res.proposal, &res.warnings, replied_msg.is_some());
+    let card = format_proposal_card(&res.proposal, &res.warnings, replied_msg.is_some(), &res.traces);
     Ok((res.proposal, card))
 }
 
@@ -469,7 +475,7 @@ async fn handle_steer(
     // Don't feed the bot's own proposal card back as a user reference message
     let ctx_msg = replied_msg.filter(|m| !is_branded_bot_message(&m.text));
     let res = steer_script_proposal(&runner.db, &runner.llm, proposal_id, note, ctx_msg).await?;
-    let card = format_proposal_card(&res.proposal, &res.warnings, ctx_msg.is_some());
+    let card = format_proposal_card(&res.proposal, &res.warnings, ctx_msg.is_some(), &res.traces);
     Ok((res.proposal, card))
 }
 
@@ -497,6 +503,7 @@ async fn handle_confirm_proposal(
         &built.warnings,
         built.repaired,
         Some(&built.harness),
+        &built.traces,
         true,
     ))
 }
@@ -649,6 +656,7 @@ async fn handle_revise(
         &generated.warnings,
         generated.repaired,
         Some(&generated.harness),
+        &generated.traces,
         true,
     ))
 }
@@ -699,7 +707,12 @@ async fn handle_show(runner: &Arc<Runner>, args: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("Script #{id} not found"))?;
     let caps = parse_capabilities(&script.capabilities()).unwrap_or_default();
     let warnings = capability_warnings(&caps);
-    Ok(format_script_preview(&script, &warnings, false, None, true))
+    let traces = runner
+        .db
+        .list_build_traces(Some("script"), Some(id), 8)
+        .await
+        .unwrap_or_default();
+    Ok(format_script_preview(&script, &warnings, false, None, &traces, true))
 }
 
 async fn handle_approve(runner: &Arc<Runner>, msg: &TgMessage, args: &str) -> Result<String> {
@@ -940,6 +953,56 @@ async fn handle_logs(runner: &Arc<Runner>, args: &str) -> Result<String> {
     Ok(lines.join("\n"))
 }
 
+async fn handle_traces(runner: &Arc<Runner>, args: &str) -> Result<String> {
+    let traces = if let Some(id) = parse_optional_id(args)? {
+        runner
+            .db
+            .list_build_traces(Some("script"), Some(id), 10)
+            .await?
+    } else {
+        runner.db.list_build_traces(None, None, 10).await?
+    };
+    if traces.is_empty() {
+        return Ok("<i>No LLM build traces / CoT recorded yet.</i>".into());
+    }
+    let mut blocks = vec!["🧠 <b>Recent Build Logs &amp; LLM CoT</b>".to_string()];
+    for t in traces.into_iter().take(6) {
+        let icon = if t.status == "ok" { "✅" } else { "❌" };
+        let model = t.model.as_deref().unwrap_or("sandbox");
+        let eid = t
+            .entity_id
+            .map(|i| format!("#{i}"))
+            .unwrap_or_else(|| "#?".into());
+        let mut inner = Vec::new();
+        if !t.log_text.trim().is_empty() {
+            inner.push(format!(
+                "<b>Log:</b>\n{}",
+                escape_html(&truncate_chars(t.log_text.trim(), 500))
+            ));
+        }
+        if !t.reasoning_text.trim().is_empty() {
+            inner.push(format!(
+                "<b>CoT:</b>\n{}",
+                escape_html(&truncate_chars(t.reasoning_text.trim(), 800))
+            ));
+        }
+        blocks.push(format!(
+            "{icon} <b>{}</b> ({} {eid}) · <code>{}</code> · {}ms · {} tok\n<blockquote expandable>{}</blockquote>",
+            escape_html(&t.stage),
+            escape_html(&t.entity_kind),
+            escape_html(model),
+            t.duration_ms,
+            t.tokens,
+            if inner.is_empty() {
+                "<i>No details</i>".to_string()
+            } else {
+                inner.join("\n")
+            }
+        ));
+    }
+    Ok(blocks.join("\n"))
+}
+
 async fn handle_errors(runner: &Arc<Runner>) -> Result<String> {
     let errs = runner.db.list_error_logs(10).await?;
     if errs.is_empty() {
@@ -963,6 +1026,7 @@ pub fn format_proposal_card(
     proposal: &ProposalRow,
     warnings: &[String],
     used_reply_ctx: bool,
+    traces: &[BuildTraceRow],
 ) -> String {
     let scope = match proposal.thread_id {
         Some(tid) => format!("{}:{tid}", proposal.chat_id),
@@ -977,6 +1041,9 @@ pub fn format_proposal_card(
         "📋 <b>Proposal #P{}</b> (scope <code>{}</code>{ctx_badge})\n{}",
         proposal.id, scope, proposal.proposal_markdown
     );
+    if let Some(cot_block) = format_traces_expandable(traces) {
+        out.push_str(&format!("\n{cot_block}"));
+    }
     for w in warnings {
         out.push_str(&format!("\n⚠️ <b>{}</b>", escape_html(w)));
     }
@@ -985,6 +1052,36 @@ pub fn format_proposal_card(
         proposal.id
     ));
     out
+}
+
+fn format_traces_expandable(traces: &[BuildTraceRow]) -> Option<String> {
+    let mut lines = Vec::new();
+    for t in traces.iter().rev() {
+        let icon = if t.status == "ok" { "✓" } else { "✗" };
+        lines.push(format!(
+            "{icon} <b>{}</b> ({}ms, {} tok)",
+            escape_html(&t.stage),
+            t.duration_ms,
+            t.tokens
+        ));
+        if !t.reasoning_text.trim().is_empty() {
+            lines.push(format!(
+                "🧠 {}",
+                escape_html(&truncate_chars(t.reasoning_text.trim(), 500))
+            ));
+        }
+        if !t.log_text.trim().is_empty() {
+            lines.push(escape_html(&truncate_chars(t.log_text.trim(), 300)));
+        }
+    }
+    if lines.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "<blockquote expandable><b>🧠 LLM CoT &amp; Build Log:</b>\n{}</blockquote>",
+            lines.join("\n")
+        ))
+    }
 }
 
 /// Formats a super concise Error + LLM Fix Proposal card for group/topic delivery,
@@ -1060,6 +1157,7 @@ fn format_script_preview(
     warnings: &[String],
     repaired: bool,
     harness: Option<&HarnessReport>,
+    traces: &[BuildTraceRow],
     include_code: bool,
 ) -> String {
     let scope = match script.thread_id {
@@ -1099,6 +1197,9 @@ fn format_script_preview(
 
     if let Some(h) = harness {
         out.push_str(&format!("\n{}", h.format_telegram_block()));
+    }
+    if let Some(cot_block) = format_traces_expandable(traces) {
+        out.push_str(&format!("\n{cot_block}"));
     }
 
     for w in warnings {
