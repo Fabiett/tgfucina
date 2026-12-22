@@ -549,8 +549,10 @@
         <h1>tgfucina</h1>
       </div>
       <span class="pill" id="authPill">Checking auth…</span>
-      <span class="pill info" id="llmPill">LLM…</span>
-      <span class="pill purple" id="anthPill" style="display:none">⚡ Anthropic</span>
+      <span class="pill info" id="llmPill">Tier 1…</span>
+      <span class="pill purple" id="anthPill" style="display:none">⚡ Tier 2 Anthropic</span>
+      <span class="pill" id="ctrlBotPill" style="display:none">🎛️ Control Bot</span>
+      <span class="pill info" id="workersPill" style="display:none">🤖 0 workers</span>
     </div>
     <div class="header-meta">
       <span class="pill" id="statsPill">Loading…</span>
@@ -576,6 +578,9 @@
     </button>
     <button class="tab-btn" data-tab="db" onclick="switchTab('db')">
       🗄️ Sandbox DB, KV &amp; Errors
+    </button>
+    <button class="tab-btn" data-tab="workers" onclick="switchTab('workers')">
+      🤖 Workers, Control &amp; Shadow <span class="cnt zero" id="cntWorkers">0</span>
     </button>
   </nav>
 </div>
@@ -690,7 +695,16 @@
         <h2>💬 Ask About Scripts, Chats &amp; Channels</h2>
         <p class="muted">Strictly <b>read-only</b> Q&amp;A (same as Telegram <code>.ask</code> / <code>.q</code>) powered by the <b>open model</b> with <b>live read-only Telegram API tools</b> (dialogs, forum topics, recent/searched messages, SandboxDB SQL). Works <b>with or without</b> a target script.</p>
 
-        <label>Target Script (optional — leave empty for general / channel ID / live chat questions)</label>
+        <label>Source Scope</label>
+        <select id="askScopeSelect">
+          <option value="auto" selected>✨ Auto (route by intent)</option>
+          <option value="chat">💬 chat — Local chat/topic history (Private Tier 1)</option>
+          <option value="script">📜 script — Script logic, triggers &amp; logs</option>
+          <option value="db">🗄️ db — Private script SQLite data</option>
+          <option value="web">🌐 web — Live external web search (SearXNG)</option>
+        </select>
+
+        <label>Target Script (optional — required for explicit script/db scope)</label>
         <select id="askScriptSelect"></select>
 
         <label>Your Question</label>
@@ -798,6 +812,43 @@
       </div>
     </div>
   </section>
+
+  <!-- TAB 7: WORKERS, CONTROL BOT & SHADOW OUTPUT -->
+  <section id="tab-workers" class="tab-pane">
+    <div class="grid-2">
+      <div class="card">
+        <h2>🎛️ Control Bot (Threaded DM Interface)</h2>
+        <div id="controlBotBox"><p class="muted">Loading Control Bot status…</p></div>
+
+        <h2 style="margin-top:18px">🤖 Worker Bot Pool (<code>bot:&lt;alias&gt;</code>)</h2>
+        <p class="muted">Register independent worker bots by alias (e.g. <code>games</code>, <code>news</code>, <code>main</code>). Tokens are never returned in API responses.</p>
+        <div class="grid-auto">
+          <div>
+            <label style="margin-top:0">Alias</label>
+            <input id="workerAliasInput" placeholder="games" />
+          </div>
+          <div>
+            <label style="margin-top:0">Bot Token</label>
+            <input id="workerTokenInput" type="password" placeholder="123456:ABC-DEF..." />
+          </div>
+        </div>
+        <div class="row mobile-stack" style="margin-top:8px">
+          <button onclick="testWorkerToken()">🔍 Test Token</button>
+          <button class="primary" onclick="saveWorkerBot()">➕ Save &amp; Start Worker</button>
+        </div>
+        <div id="workersListBox" style="margin-top:12px"><p class="muted">No worker bots registered yet.</p></div>
+      </div>
+
+      <div class="card">
+        <div class="row between" style="margin-bottom:8px">
+          <h2 style="margin:0">👻 Shadow Outputs &amp; Pending Confirmations</h2>
+          <button class="sm" onclick="loadWorkersAndShadow()">↻ Reload</button>
+        </div>
+        <div id="confirmationsBox" style="margin-bottom:12px"></div>
+        <div id="shadowOutputsBox"><p class="muted">No shadow outputs recorded yet.</p></div>
+      </div>
+    </div>
+  </section>
 </main>
 
 <script>
@@ -807,6 +858,10 @@ const state = {
   proposals: [],
   fixes: [],
   traces: [],
+  workers: [],
+  controlBot: null,
+  shadowOutputs: [],
+  confirmations: [],
   traceFilter: 'all',
   selectedScriptId: null,
   askHistory: [],
@@ -854,6 +909,7 @@ function switchTab(name) {
   if (name === 'db') { loadSandboxDbAndKv(); loadErrors(); }
   if (name === 'traces') { loadTraces(); }
   if (name === 'ask') { renderAskSelector(); }
+  if (name === 'workers') { loadWorkersAndShadow(); }
 }
 
 async function api(url, opts = {}) {
@@ -953,17 +1009,19 @@ async function clearTraces() {
 
 async function refreshAll() {
   try {
-    const [health, chats, scripts, proposals, fixes] = await Promise.all([
+    const [health, chats, scripts, proposals, fixes, workers] = await Promise.all([
       api('/healthz'),
       api('/api/chats'),
       api('/api/scripts'),
       api('/api/proposals?limit=50'),
       api('/api/fixes?limit=50'),
+      api('/api/workers').catch(() => []),
     ]);
     state.chats = chats;
     state.scripts = scripts;
     state.proposals = proposals;
     state.fixes = fixes;
+    state.workers = workers;
 
     renderHealth(health);
     renderChatSelectors();
@@ -995,14 +1053,29 @@ function renderHealth(h) {
     document.getElementById('authStepPass').style.display = st === 'awaiting_password' ? 'flex' : 'none';
     if (h.auth?.hint) document.getElementById('passHint').textContent = 'Hint: ' + h.auth.hint;
   }
-  document.getElementById('llmPill').textContent = (h.llm_provider || '?') + ' / ' + (h.llm_model || '?');
+  document.getElementById('llmPill').textContent = 'Tier 1: ' + (h.llm_provider || '?') + ' / ' + (h.llm_model || '?');
   state.anthropicConfigured = !!h.anthropic_configured;
   state.anthropicModel = h.anthropic_model || 'opus-latest';
   const anthPill = document.getElementById('anthPill');
   if (anthPill) {
     anthPill.style.display = state.anthropicConfigured ? 'inline-flex' : 'none';
-    anthPill.textContent = '⚡ Anthropic (' + state.anthropicModel + ')';
+    anthPill.textContent = '⚡ Tier 2: Anthropic (' + state.anthropicModel + ')';
   }
+  const ctrlPill = document.getElementById('ctrlBotPill');
+  if (ctrlPill && h.control_bot) {
+    ctrlPill.style.display = 'inline-flex';
+    ctrlPill.className = 'pill ' + (h.control_bot.configured ? 'ok' : 'warn');
+    ctrlPill.textContent = h.control_bot.configured
+      ? '🎛️ @' + (h.control_bot.username || 'control') + (h.control_bot.threaded_mode ? ' (6 topics)' : ' (DM)')
+      : '🎛️ Control Bot off';
+  }
+  const wPill = document.getElementById('workersPill');
+  const wCount = (h.worker_bots_online || []).length;
+  if (wPill) {
+    wPill.style.display = 'inline-flex';
+    wPill.textContent = `🤖 ${wCount} worker${wCount === 1 ? '' : 's'}`;
+  }
+  setBadgeCount('cntWorkers', wCount);
   const propLlmWrap = document.getElementById('propLlmWrap');
   if (propLlmWrap) propLlmWrap.style.display = state.anthropicConfigured ? 'block' : 'none';
   document.getElementById('statsPill').textContent =
@@ -1376,7 +1449,7 @@ async function selectScript(id, scrollIntoViewOnMobile = false) {
     ]);
     const s = detail.script;
     const caps = detail.capabilities || [];
-    const allCaps = ['read_history', 'send_message', 'react', 'kv_storage', 'db_storage', 'llm_call'];
+    const allCaps = ['read_history', 'send_message', 'react', 'notify_owner', 'kv_storage', 'db_storage', 'llm_call'];
     const revs = detail.revisions || [];
     const traces = detail.traces || [];
     const scopes = detail.scopes || [];
@@ -1395,6 +1468,8 @@ async function selectScript(id, scrollIntoViewOnMobile = false) {
           <h2 style="margin:0">#${s.id} ${esc(s.name)}</h2>
           <span class="pill info">v${s.version}</span>
           <span class="pill ${stCls}">${esc(s.status)}</span>
+          <span class="pill purple">${esc(s.runner || 'userbot:silent')}</span>
+          ${s.shadow_mode ? '<span class="pill warn">👻 shadow</span>' : ''}
         </div>
         <div class="row">
           <button onclick="openAskForScript(${s.id})">💬 Ask</button>
@@ -1428,6 +1503,24 @@ async function selectScript(id, scrollIntoViewOnMobile = false) {
       ${(detail.warnings || []).map(w => `<div class="banner warn">⚠️ ${esc(w)}</div>`).join('')}
 
       <div id="runOutputBox"></div>
+
+      <!-- Runner Scope & Shadow Mode Controls -->
+      <div class="section-box">
+        <div class="row between" style="margin-bottom:6px">
+          <h3 style="margin:0">⚡ Execution Runner &amp; Shadow Mode</h3>
+          <button class="sm ${s.shadow_mode ? 'ok' : 'warn'}" onclick="toggleShadowMode(${s.id}, ${!s.shadow_mode})">
+            ${s.shadow_mode ? '🚀 Promote to Live (Disable Shadow)' : '👻 Enable Shadow Mode'}
+          </button>
+        </div>
+        <div class="row mobile-stack">
+          <select id="runnerSelect-${s.id}" style="max-width:260px">
+            <option value="userbot:silent" ${s.runner === 'userbot:silent' ? 'selected' : ''}>🔇 userbot:silent (passive observer)</option>
+            <option value="userbot:active" ${s.runner === 'userbot:active' ? 'selected' : ''}>⚡ userbot:active (elevated safeguards)</option>
+            ${(state.workers || []).map(w => `<option value="bot:${esc(w.alias)}" ${s.runner === 'bot:' + w.alias ? 'selected' : ''}>🤖 bot:${esc(w.alias)} (${esc(w.status)})</option>`).join('')}
+          </select>
+          <button class="primary sm" onclick="migrateRunner(${s.id})">Switch Runner</button>
+        </div>
+      </div>
 
       <!-- Two-Mode Import Script to Another Chat / Channel / Topic -->
       <div class="section-box">
@@ -1812,10 +1905,12 @@ async function submitAsk() {
   document.getElementById('askQuestion').value = '';
   startLiveTracePoll('Answering question…');
 
+  const scopeVal = document.getElementById('askScopeSelect')?.value || 'auto';
   try {
     const res = await api('/api/ask', {
       method: 'POST',
       body: JSON.stringify({
+        scope: scopeVal,
         script_id: scriptVal ? Number(scriptVal) : null,
         question,
       }),
@@ -1823,7 +1918,7 @@ async function submitAsk() {
     entry.pending = false;
     entry.answer = res.answer;
     entry.reasoning = res.reasoning || '';
-    entry.tool_calls = res.tool_calls || [];
+    entry.tool_calls = (res.tool_calls || []).map(tc => typeof tc === 'string' ? { tool: tc, args_summary: '', duration_ms: 0, result_summary: '' } : tc);
     entry.focused_script_ids = res.focused_script_ids || [];
     renderAskThread();
   } catch (e) {
@@ -1837,6 +1932,158 @@ async function submitAsk() {
 }
 
 // ── Fix Inbox ──
+
+async function loadWorkersAndShadow() {
+  try {
+    const [ctrl, workers, shadows, confs] = await Promise.all([
+      api('/api/control-bot'),
+      api('/api/workers'),
+      api('/api/shadow-outputs?limit=30'),
+      api('/api/confirmations'),
+    ]);
+    state.controlBot = ctrl;
+    state.workers = workers;
+    state.shadowOutputs = shadows;
+    state.confirmations = confs;
+    renderWorkersAndShadow();
+  } catch (e) {
+    showToast('Failed loading workers/control: ' + esc(e.message), 'err');
+  }
+}
+
+function renderWorkersAndShadow() {
+  const cBox = document.getElementById('controlBotBox');
+  if (cBox && state.controlBot) {
+    const c = state.controlBot;
+    cBox.innerHTML = c.configured
+      ? `<div class="row" style="gap:6px;margin-bottom:8px">
+           <span class="pill ok">@${esc(c.username || 'control')}</span>
+           <span class="pill ${c.threaded_mode ? 'ok' : 'warn'}">${c.threaded_mode ? '6 DM Topics Active' : 'Unthreaded DM Fallback'}</span>
+         </div>
+         ${c.last_error ? `<div class="banner warn">${esc(c.last_error)}</div>` : ''}
+         <div class="chip-row">${(c.topics || []).map(t => `<span class="pill info">${esc(t.title)} (#${t.thread_id})</span>`).join('')}</div>`
+      : `<div class="banner warn">Control Bot not configured. Set <code>CONTROL_BOT_TOKEN</code> in <code>.env</code> and enable Threaded Mode in @BotFather.</div>`;
+  }
+
+  const wBox = document.getElementById('workersListBox');
+  if (wBox) {
+    wBox.innerHTML = state.workers.length
+      ? state.workers.map(w => `
+          <div class="list-item">
+            <div class="row between">
+              <div>
+                <b>🤖 <code>bot:${esc(w.alias)}</code></b>
+                ${w.username ? `<span class="muted"> @${esc(w.username)}</span>` : ''}
+              </div>
+              <div class="row" style="gap:6px">
+                <span class="pill ${w.status === 'online' ? 'ok' : w.status === 'error' ? 'err' : 'warn'}">${esc(w.status)}</span>
+                <button class="sm danger" onclick="deleteWorkerBot('${esc(w.alias)}')">✕</button>
+              </div>
+            </div>
+            ${w.last_error ? `<div class="muted" style="color:#fca5a5;margin-top:4px">${esc(w.last_error)}</div>` : ''}
+          </div>
+        `).join('')
+      : '<p class="muted">No worker bots registered yet.</p>';
+  }
+
+  const cfBox = document.getElementById('confirmationsBox');
+  if (cfBox) {
+    cfBox.innerHTML = state.confirmations.length
+      ? state.confirmations.map(cf => `
+          <div class="banner warn">
+            <b>⚠️ Pending Confirmation #${cf.id}</b>: <code>${esc(cf.kind)}</code> for Script #${cf.script_id}
+            <div class="row" style="margin-top:6px">
+              <button class="ok sm" onclick="resolveConfirmation(${cf.id}, true)">✅ Approve</button>
+              <button class="danger sm" onclick="resolveConfirmation(${cf.id}, false)">✕ Cancel</button>
+            </div>
+          </div>
+        `).join('')
+      : '';
+  }
+
+  const sBox = document.getElementById('shadowOutputsBox');
+  if (sBox) {
+    sBox.innerHTML = state.shadowOutputs.length
+      ? state.shadowOutputs.map(so => `
+          <div class="list-item">
+            <div class="row between">
+              <b>👻 Script #${so.script_id} · <code>${esc(so.action_kind)}</code></b>
+              <span class="muted">${esc(so.created_at)}</span>
+            </div>
+            <pre class="wrap" style="margin:6px 0 0">${esc(so.payload_json)}</pre>
+          </div>
+        `).join('')
+      : '<p class="muted">No shadow outputs recorded yet.</p>';
+  }
+}
+
+async function testWorkerToken() {
+  const token = document.getElementById('workerTokenInput')?.value.trim();
+  if (!token) return showToast('Enter a bot token first.', 'warn');
+  try {
+    const me = await api('/api/workers/test', { method: 'POST', body: JSON.stringify({ token }) });
+    showToast(`Token valid! Bot: @${esc(me.username || me.first_name)} (id ${me.id})`, 'ok');
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function saveWorkerBot() {
+  const alias = document.getElementById('workerAliasInput')?.value.trim().toLowerCase();
+  const token = document.getElementById('workerTokenInput')?.value.trim();
+  if (!alias || !token) return showToast('Alias and bot token are required.', 'warn');
+  try {
+    await api('/api/workers', { method: 'POST', body: JSON.stringify({ alias, token, enabled: true }) });
+    document.getElementById('workerAliasInput').value = '';
+    document.getElementById('workerTokenInput').value = '';
+    showToast(`Worker bot:${esc(alias)} saved & started.`, 'ok');
+    loadWorkersAndShadow();
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function deleteWorkerBot(alias) {
+  if (!confirm(`Remove worker bot:${alias}?`)) return;
+  try {
+    await api(`/api/workers/${encodeURIComponent(alias)}`, { method: 'DELETE' });
+    showToast(`Removed bot:${esc(alias)}.`, 'ok');
+    loadWorkersAndShadow();
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function toggleShadowMode(id, shadowMode) {
+  try {
+    await api(`/api/scripts/${id}/shadow`, { method: 'POST', body: JSON.stringify({ shadow_mode: shadowMode }) });
+    showToast(shadowMode ? 'Shadow Mode enabled (outputs diverted).' : 'Promoted to Live Execution!', 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function migrateRunner(id) {
+  const target = document.getElementById('runnerSelect-' + id)?.value;
+  if (!target) return;
+  let confirmed = false;
+  if (target === 'userbot:active') {
+    confirmed = confirm('ELEVATED SAFEGUARDS: This script will operate under your personal account (userbot:active), start in Shadow Mode, ignore outgoing messages, and enforce hard rate limits. Confirm?');
+    if (!confirmed) return;
+  }
+  try {
+    await api(`/api/scripts/${id}/runner`, {
+      method: 'POST',
+      body: JSON.stringify({ runner: target, confirmed_elevated: confirmed }),
+    });
+    showToast(`Migrated script #${id} to ${esc(target)}.`, 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function resolveConfirmation(id, approve) {
+  try {
+    await api(`/api/confirmations/${id}/${approve ? 'approve' : 'cancel'}`, { method: 'POST' });
+    showToast(approve ? 'Confirmation approved.' : 'Confirmation cancelled.', 'ok');
+    loadWorkersAndShadow();
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
 
 function renderFixes() {
   const box = document.getElementById('fixesList');

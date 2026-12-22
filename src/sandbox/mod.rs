@@ -1,12 +1,16 @@
 pub mod capabilities;
 pub mod db;
 
+use crate::control_bot::{ControlBot, ControlTopic, OriginRef};
 use crate::db::{Db, NewLlmUsage, ScriptRow};
-use crate::format::{truncate_chars, DEFAULT_REACTION_EMOJI};
+use crate::format::{escape_html, truncate_chars, DEFAULT_REACTION_EMOJI};
 use crate::llm::{ChatTurn, LlmClient, LlmRequest, Role};
 use crate::sandbox::capabilities::{parse_capabilities, Capability};
 use crate::sandbox::db::SandboxDb;
-use crate::tg::{HistoryQuery, ScriptScope, SendOpts, TgGateway, TgMessage};
+use crate::tg::{
+    HistoryQuery, InlineButton, InlineKeyboard, ScriptScope, SendOpts, TgGateway, TgMessage,
+};
+use crate::worker_pool::WorkerBotGateway;
 use anyhow::{anyhow, bail, Result};
 use chrono::Utc;
 use rquickjs::function::Async;
@@ -27,6 +31,7 @@ pub enum EntryPoint {
     OnMessage,
     OnSchedule,
     Run,
+    OnCallback,
 }
 
 impl EntryPoint {
@@ -35,8 +40,29 @@ impl EntryPoint {
             Self::OnMessage => "onMessage",
             Self::OnSchedule => "onSchedule",
             Self::Run => "run",
+            Self::OnCallback => "onCallback",
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CallbackContextPayload {
+    pub id: String,
+    pub data: String,
+    pub user_id: i64,
+    pub user_name: String,
+    pub username: Option<String>,
+    pub msg_id: Option<i32>,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+}
+
+#[derive(Clone, Default)]
+pub struct SandboxRuntimeExtras {
+    pub control_bot: Option<Arc<ControlBot>>,
+    pub worker_gateway: Option<Arc<WorkerBotGateway>>,
+    pub shadow_mode_override: Option<bool>,
+    pub callback: Option<CallbackContextPayload>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +98,8 @@ pub struct SandboxLimits {
 struct SharedRunState {
     script_id: i64,
     script_name: String,
+    runner: String,
+    shadow_mode: bool,
     scope: ScriptScope,
     capabilities: BTreeSet<Capability>,
     dry_run: bool,
@@ -88,6 +116,8 @@ struct SharedRunState {
     db: Db,
     tg: Arc<dyn TgGateway>,
     llm: LlmClient,
+    control_bot: Option<Arc<ControlBot>>,
+    worker_gateway: Option<Arc<WorkerBotGateway>>,
 }
 
 impl SharedRunState {
@@ -130,6 +160,16 @@ impl SharedRunState {
                 "PermissionDenied: script #{} lacks '{}' capability",
                 self.script_id,
                 cap.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_not_silent_runner(&self, action: &str) -> Result<()> {
+        if self.runner == "userbot:silent" {
+            bail!(
+                "PermissionDenied: script #{} runs as 'userbot:silent' and is strictly blocked from '{action}' in chats (use notify.send() for private Control Bot alerts)",
+                self.script_id
             );
         }
         Ok(())
@@ -211,6 +251,10 @@ globalThis.llm = Object.freeze({
   complete: async (prompt, opts) => __unwrap(await __host_llm_complete(String(prompt ?? ""), JSON.stringify(opts || {}))),
 });
 
+globalThis.notify = Object.freeze({
+  send: async (text) => __unwrap(await __host_notify_send(String(text ?? ""))),
+});
+
 globalThis.log = Object.freeze({
   info: (...args) => { __host_log("info", args.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" ")); },
   warn: (...args) => { __host_log("warn", args.map(a => typeof a === "string" ? a : JSON.stringify(a)).join(" ")); },
@@ -280,6 +324,8 @@ pub async fn validate_script(code: &str, trigger_kind: &str) -> Result<()> {
 pub struct ScriptContextPayload {
     pub script_id: i64,
     pub script_name: String,
+    pub runner: String,
+    pub shadow_mode: bool,
     pub chat_id: i64,
     pub thread_id: Option<i64>,
     pub dry_run: bool,
@@ -288,6 +334,8 @@ pub struct ScriptContextPayload {
     pub activated_at_unix: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<TgMessage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callback: Option<CallbackContextPayload>,
 }
 
 /// Executes a script in a fresh, isolated QuickJS runtime locked to the script's
@@ -334,6 +382,36 @@ pub async fn execute_script_in_scope(
     llm: LlmClient,
     scope_override: Option<ScriptScope>,
 ) -> ExecutionResult {
+    execute_script_v2(
+        script,
+        entry,
+        incoming_message,
+        dry_run,
+        limits,
+        db,
+        tg,
+        llm,
+        scope_override,
+        SandboxRuntimeExtras::default(),
+    )
+    .await
+}
+
+/// Full v2 sandbox execution supporting runner guardrails (`userbot:silent`, `userbot:active`, `bot:<alias>`),
+/// shadow mode output diversion to Control Bot, `notify.send()`, inline buttons, and `onCallback`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_script_v2(
+    script: &ScriptRow,
+    entry: EntryPoint,
+    incoming_message: Option<TgMessage>,
+    dry_run: bool,
+    limits: SandboxLimits,
+    db: Db,
+    tg: Arc<dyn TgGateway>,
+    llm: LlmClient,
+    scope_override: Option<ScriptScope>,
+    extras: SandboxRuntimeExtras,
+) -> ExecutionResult {
     let started = Instant::now();
     let caps = match parse_capabilities(&script.capabilities()) {
         Ok(c) => c,
@@ -357,10 +435,15 @@ pub async fn execute_script_in_scope(
     });
     let effective_chat_id = scope.chat_id;
     let effective_thread_id = scope.thread_id;
+    let shadow_mode = extras
+        .shadow_mode_override
+        .unwrap_or_else(|| script.is_shadow());
 
     let shared = Arc::new(SharedRunState {
         script_id: script.id,
         script_name: script.name.clone(),
+        runner: script.runner.clone(),
+        shadow_mode,
         scope,
         capabilities: caps,
         dry_run,
@@ -377,6 +460,8 @@ pub async fn execute_script_in_scope(
         db,
         tg,
         llm,
+        control_bot: extras.control_bot,
+        worker_gateway: extras.worker_gateway,
     });
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -429,6 +514,8 @@ pub async fn execute_script_in_scope(
     let ctx_payload = ScriptContextPayload {
         script_id: script.id,
         script_name: script.name.clone(),
+        runner: script.runner.clone(),
+        shadow_mode,
         chat_id: effective_chat_id,
         thread_id: effective_thread_id,
         dry_run,
@@ -436,6 +523,7 @@ pub async fn execute_script_in_scope(
         now_unix: now.timestamp(),
         activated_at_unix,
         message: incoming_message,
+        callback: extras.callback,
     };
     let ctx_json = serde_json::to_string(&ctx_payload).unwrap_or_else(|_| "{}".to_string());
     let code = script.code.clone();
@@ -537,12 +625,20 @@ struct JsHistoryOpts {
 }
 
 #[derive(Deserialize, Default)]
+struct JsButtonSpec {
+    text: String,
+    data: Option<String>,
+    url: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
 struct JsSendOpts {
     #[serde(rename = "parseMode")]
     parse_mode: Option<String>,
     #[serde(rename = "replyTo")]
     reply_to: Option<i32>,
     silent: Option<bool>,
+    buttons: Option<Vec<Vec<JsButtonSpec>>>,
 }
 
 #[derive(Deserialize, Default)]
@@ -672,6 +768,9 @@ fn register_host_functions<'js>(
             Async(move |text: String, opts_json: String| {
                 let s = s.clone();
                 async move {
+                    if let Err(e) = s.ensure_not_silent_runner("sendMessage") {
+                        return host_err(e);
+                    }
                     if let Err(e) = s.require_cap(Capability::SendMessage) {
                         return host_err(e);
                     }
@@ -679,6 +778,21 @@ fn register_host_functions<'js>(
                         return host_err(e);
                     }
                     let opts: JsSendOpts = serde_json::from_str(&opts_json).unwrap_or_default();
+                    let keyboard = opts.buttons.map(|rows| {
+                        InlineKeyboard::new(
+                            rows.into_iter()
+                                .map(|row| {
+                                    row.into_iter()
+                                        .map(|b| InlineButton {
+                                            text: b.text,
+                                            callback_data: b.data,
+                                            url: b.url,
+                                        })
+                                        .collect()
+                                })
+                                .collect(),
+                        )
+                    });
                     let send_opts = SendOpts {
                         parse_mode: opts.parse_mode,
                         reply_to: opts.reply_to,
@@ -704,7 +818,58 @@ fn register_host_functions<'js>(
                         .await;
                         return host_ok(serde_json::json!({ "messageId": 0, "simulated": true }));
                     }
-                    match s.tg.send_message(&s.scope, &text, send_opts).await {
+                    if s.shadow_mode {
+                        let payload = serde_json::json!({
+                            "text": text,
+                            "reply_to": send_opts.reply_to,
+                            "runner": s.runner,
+                        });
+                        let _ = s
+                            .db
+                            .record_shadow_output(
+                                s.script_id,
+                                None,
+                                s.scope.chat_id,
+                                s.scope.thread_id,
+                                "send_message",
+                                &payload.to_string(),
+                            )
+                            .await;
+                        if let Some(ref cb) = s.control_bot {
+                            let origin = OriginRef {
+                                chat_id: s.scope.chat_id,
+                                thread_id: s.scope.thread_id,
+                                msg_id: send_opts.reply_to,
+                            };
+                            let card = format!(
+                                "👻 <b>Shadow sendMessage</b> · <code>{}</code> (<code>{}</code>)\n\n{}",
+                                escape_html(&s.script_name),
+                                escape_html(&s.runner),
+                                truncate_chars(&text, 2000),
+                            );
+                            let _ = cb.send(ControlTopic::Shadow, Some(&origin), &card, None).await;
+                        }
+                        s.push_action(RecordedAction {
+                            action: "send_message".into(),
+                            simulated: true,
+                            summary: format!("Shadow sendMessage ({} chars)", text.chars().count()),
+                            details: payload,
+                        })
+                        .await;
+                        return host_ok(serde_json::json!({ "messageId": 0, "shadow": true }));
+                    }
+                    let send_res = if let Some(ref wg) = s.worker_gateway {
+                        wg.send_message_with_buttons(
+                            &s.scope,
+                            &text,
+                            send_opts,
+                            keyboard.as_ref(),
+                        )
+                        .await
+                    } else {
+                        s.tg.send_message(&s.scope, &text, send_opts).await
+                    };
+                    match send_res {
                         Ok(msg_id) => {
                             s.push_action(RecordedAction {
                                 action: "send_message".into(),
@@ -737,6 +902,9 @@ fn register_host_functions<'js>(
             Async(move |msg_id: f64, text: String, opts_json: String| {
                 let s = s.clone();
                 async move {
+                    if let Err(e) = s.ensure_not_silent_runner("editMessage") {
+                        return host_err(e);
+                    }
                     if let Err(e) = s.require_cap(Capability::SendMessage) {
                         return host_err(e);
                     }
@@ -767,6 +935,41 @@ fn register_host_functions<'js>(
                         .await;
                         return host_ok(serde_json::json!({ "ok": true, "simulated": true }));
                     }
+                    if s.shadow_mode {
+                        let payload = serde_json::json!({ "msg_id": id, "text": text, "runner": s.runner });
+                        let _ = s
+                            .db
+                            .record_shadow_output(
+                                s.script_id,
+                                None,
+                                s.scope.chat_id,
+                                s.scope.thread_id,
+                                "edit_message",
+                                &payload.to_string(),
+                            )
+                            .await;
+                        if let Some(ref cb) = s.control_bot {
+                            let origin = OriginRef {
+                                chat_id: s.scope.chat_id,
+                                thread_id: s.scope.thread_id,
+                                msg_id: Some(id),
+                            };
+                            let card = format!(
+                                "👻 <b>Shadow editMessage #{id}</b> · <code>{}</code>\n\n{}",
+                                escape_html(&s.script_name),
+                                truncate_chars(&text, 2000),
+                            );
+                            let _ = cb.send(ControlTopic::Shadow, Some(&origin), &card, None).await;
+                        }
+                        s.push_action(RecordedAction {
+                            action: "edit_message".into(),
+                            simulated: true,
+                            summary: format!("Shadow editMessage #{id}"),
+                            details: payload,
+                        })
+                        .await;
+                        return host_ok(serde_json::json!({ "ok": true, "shadow": true }));
+                    }
                     match s.tg.edit_message(&s.scope, id, &text, send_opts).await {
                         Ok(()) => {
                             s.push_action(RecordedAction {
@@ -787,7 +990,7 @@ fn register_host_functions<'js>(
         globals.set("__host_tg_edit_message", f)?;
     }
 
-    // __host_tg_react(msg_id, emoji) — supports any Telegram reaction emoji (defaults to 🤖 if omitted)
+    // __host_tg_react(msg_id, emoji)
     {
         let s = shared.clone();
         let f = Function::new(
@@ -795,6 +998,9 @@ fn register_host_functions<'js>(
             Async(move |msg_id: f64, emoji_raw: String| {
                 let s = s.clone();
                 async move {
+                    if let Err(e) = s.ensure_not_silent_runner("react") {
+                        return host_err(e);
+                    }
                     if let Err(e) = s.require_cap(Capability::React) {
                         return host_err(e);
                     }
@@ -824,6 +1030,43 @@ fn register_host_functions<'js>(
                             serde_json::json!({ "ok": true, "emoji": emoji, "simulated": true }),
                         );
                     }
+                    if s.shadow_mode {
+                        let payload = serde_json::json!({ "msg_id": id, "emoji": emoji, "runner": s.runner });
+                        let _ = s
+                            .db
+                            .record_shadow_output(
+                                s.script_id,
+                                None,
+                                s.scope.chat_id,
+                                s.scope.thread_id,
+                                "react",
+                                &payload.to_string(),
+                            )
+                            .await;
+                        if let Some(ref cb) = s.control_bot {
+                            let origin = OriginRef {
+                                chat_id: s.scope.chat_id,
+                                thread_id: s.scope.thread_id,
+                                msg_id: Some(id),
+                            };
+                            let card = format!(
+                                "👻 <b>Shadow react</b> · <code>{}</code> would react {} on msg #{id}",
+                                escape_html(&s.script_name),
+                                escape_html(&emoji),
+                            );
+                            let _ = cb.send(ControlTopic::Shadow, Some(&origin), &card, None).await;
+                        }
+                        s.push_action(RecordedAction {
+                            action: "react".into(),
+                            simulated: true,
+                            summary: format!("Shadow react {emoji} on #{id}"),
+                            details: payload,
+                        })
+                        .await;
+                        return host_ok(
+                            serde_json::json!({ "ok": true, "emoji": emoji, "shadow": true }),
+                        );
+                    }
                     match s.tg.react(&s.scope, id, &emoji).await {
                         Ok(()) => {
                             s.push_action(RecordedAction {
@@ -844,6 +1087,70 @@ fn register_host_functions<'js>(
         )
         .map_err(|e| anyhow!("Failed binding __host_tg_react: {e}"))?;
         globals.set("__host_tg_react", f)?;
+    }
+
+    // __host_notify_send(text) — private personal alert routed to Control Bot -> Script Notifications
+    {
+        let s = shared.clone();
+        let f = Function::new(
+            ctx.clone(),
+            Async(move |text: String| {
+                let s = s.clone();
+                async move {
+                    if let Err(e) = s.require_cap(Capability::NotifyOwner) {
+                        return host_err(e);
+                    }
+                    if let Err(e) = s.consume_write_slot() {
+                        return host_err(e);
+                    }
+                    if s.dry_run {
+                        s.append_log(
+                            "dry-run",
+                            &format!("Would notify owner: {}", truncate_chars(&text, 200)),
+                        )
+                        .await;
+                        s.push_action(RecordedAction {
+                            action: "notify_owner".into(),
+                            simulated: true,
+                            summary: format!("Notify owner ({} chars)", text.chars().count()),
+                            details: serde_json::json!({ "text": text }),
+                        })
+                        .await;
+                        return host_ok(serde_json::json!({ "ok": true, "simulated": true }));
+                    }
+                    let origin = OriginRef {
+                        chat_id: s.scope.chat_id,
+                        thread_id: s.scope.thread_id,
+                        msg_id: None,
+                    };
+                    let body = format!(
+                        "🔔 <b>{}</b>\n{}",
+                        escape_html(&s.script_name),
+                        truncate_chars(&text, 3000)
+                    );
+                    if let Some(ref cb) = s.control_bot {
+                        if let Err(err) = cb
+                            .send(ControlTopic::Notifications, Some(&origin), &body, None)
+                            .await
+                        {
+                            return host_err(err);
+                        }
+                    } else if let Err(err) = s.tg.send_saved_message(&body).await {
+                        return host_err(err);
+                    }
+                    s.push_action(RecordedAction {
+                        action: "notify_owner".into(),
+                        simulated: false,
+                        summary: format!("Notified owner ({} chars)", text.chars().count()),
+                        details: serde_json::json!({ "preview": truncate_chars(&text, 200) }),
+                    })
+                    .await;
+                    host_ok(serde_json::json!({ "ok": true, "simulated": false }))
+                }
+            }),
+        )
+        .map_err(|e| anyhow!("Failed binding __host_notify_send: {e}"))?;
+        globals.set("__host_notify_send", f)?;
     }
 
     // __host_db_exec(sql, params_json)
@@ -1717,5 +2024,97 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("LlmDailyQuotaExceeded"));
+    }
+
+    #[tokio::test]
+    async fn userbot_silent_blocks_public_writes_and_allows_notify_owner() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let tg = Arc::new(MockTgGateway::new());
+        let cb = ControlBot::new_disabled(db.clone());
+        let llm =
+            LlmClient::new("gemini", "gemini-2.5-flash".into(), "k".into(), None, false).unwrap();
+
+        // Even if a script somehow attempts sendMessage under userbot:silent, runtime blocks it
+        let mut bad_script = db
+            .create_script(&NewScript {
+                name: "silent-try-send".into(),
+                description: "tries public send".into(),
+                prompt: "send".into(),
+                code: "async function run(ctx) { await tg.sendMessage('nope'); }".into(),
+                chat_id: -1001,
+                thread_id: Some(1),
+                trigger_kind: "one_shot".into(),
+                cron_expr: None,
+                match_regex: None,
+                capabilities: vec!["send_message".into()],
+                max_writes_per_run: 2,
+            })
+            .await
+            .unwrap();
+        bad_script.runner = "userbot:silent".into();
+        let res = execute_script_v2(
+            &bad_script,
+            EntryPoint::Run,
+            None,
+            false,
+            default_limits(),
+            db.clone(),
+            tg.clone(),
+            llm.clone(),
+            None,
+            SandboxRuntimeExtras {
+                control_bot: Some(cb.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!res.ok);
+        assert!(res
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("userbot:silent"));
+        assert!(tg.state.lock().await.sent_actions.is_empty());
+
+        // Valid userbot:silent script using notify.send() routes private alert to Control Bot Notifications
+        let good_script = db
+            .create_script(&NewScript {
+                name: "silent-watcher".into(),
+                description: "notifies owner privately".into(),
+                prompt: "watch".into(),
+                code: "async function run(ctx) { await notify.send('Deal found: 50% off'); }".into(),
+                chat_id: -1001,
+                thread_id: Some(1),
+                trigger_kind: "one_shot".into(),
+                cron_expr: None,
+                match_regex: None,
+                capabilities: vec!["notify_owner".into()],
+                max_writes_per_run: 2,
+            })
+            .await
+            .unwrap();
+        assert_eq!(good_script.runner, "userbot:silent");
+        let ok_res = execute_script_v2(
+            &good_script,
+            EntryPoint::Run,
+            None,
+            false,
+            default_limits(),
+            db,
+            tg.clone(),
+            llm,
+            None,
+            SandboxRuntimeExtras {
+                control_bot: Some(cb.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(ok_res.ok, "silent notify failed: {:?}", ok_res.error);
+        assert!(tg.state.lock().await.sent_actions.is_empty());
+        let log = cb.sent_log.lock().await.clone();
+        assert_eq!(log.len(), 1);
+        assert_eq!(log[0].topic, ControlTopic::Notifications);
+        assert!(log[0].html.contains("Deal found: 50% off"));
     }
 }

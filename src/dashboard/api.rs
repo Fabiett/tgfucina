@@ -53,6 +53,8 @@ pub async fn healthz(State(state): State<Arc<DashboardState>>) -> impl IntoRespo
         .filter(|f| f.status == "pending")
         .count();
     let llm_summary = state.runner.db.llm_usage_summary().await.ok();
+    let control_status = state.runner.control_bot.status().await;
+    let workers_online = state.runner.worker_pool.active_aliases().await;
 
     match state.runner.db.health_check().await {
         Ok(()) => (
@@ -67,6 +69,9 @@ pub async fn healthz(State(state): State<Arc<DashboardState>>) -> impl IntoRespo
                 "llm_configured": state.runner.llm.has_api_key(),
                 "anthropic_configured": state.runner.llm.has_anthropic_override(),
                 "anthropic_model": state.runner.llm.anthropic_default_model(),
+                "control_bot": control_status,
+                "worker_bots_online": workers_online,
+                "web_search_backend": state.runner.web_search.active_backend_name(),
                 "scripts_total": scripts.len(),
                 "scripts_active": active_scripts,
                 "scripts_draft": draft_scripts,
@@ -1129,6 +1134,10 @@ pub struct AskBody {
     #[serde(default)]
     pub script_id: Option<i64>,
     #[serde(default)]
+    pub script_name: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
     pub chat_id: Option<i64>,
     #[serde(default)]
     pub thread_id: Option<i64>,
@@ -1149,6 +1158,74 @@ pub async fn ask_scripts(
     let limits = state
         .runner
         .sandbox_limits(state.runner.config.script_job_timeout_secs);
+
+    // Support explicit v2 multi-source scope (`auto`, `chat`, `script`, `db`, `web`)
+    if let Some(ref raw_scope) = body.scope {
+        let resolved_name = if let Some(ref sn) = body.script_name {
+            Some(sn.clone())
+        } else if let Some(sid) = body.script_id {
+            state
+                .runner
+                .db
+                .get_script(sid)
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s.name)
+        } else {
+            None
+        };
+        let scope = match raw_scope.trim().to_lowercase().as_str() {
+            "chat" => crate::generator::AskScope::Chat,
+            "web" => crate::generator::AskScope::Web,
+            "script" => match resolved_name {
+                Some(n) => crate::generator::AskScope::Script(n),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "script scope requires script_id or script_name" })),
+                    );
+                }
+            },
+            "db" => match resolved_name {
+                Some(n) => crate::generator::AskScope::Db(n),
+                None => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": "db scope requires script_id or script_name" })),
+                    );
+                }
+            },
+            _ => crate::generator::AskScope::Auto,
+        };
+
+        return match crate::generator::ask_multi_source(
+            &state.runner.db,
+            &state.runner.llm,
+            Some(state.runner.tg.clone()),
+            &state.runner.web_search,
+            &limits,
+            scope,
+            &body.question,
+            body.chat_id,
+            body.thread_id,
+        )
+        .await
+        {
+            Ok((scope_used, res)) => {
+                let mut val = serde_json::to_value(res).unwrap();
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("scope_used".into(), serde_json::json!(scope_used));
+                }
+                (StatusCode::OK, Json(val))
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            ),
+        };
+    }
+
     match ask_about_scripts(
         &state.runner.db,
         &state.runner.llm,
@@ -1438,6 +1515,304 @@ pub async fn admin_clear_errors(State(state): State<Arc<DashboardState>>) -> imp
         Ok(cleared) => (StatusCode::OK, Json(serde_json::json!({ "cleared": cleared }))),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+// ── v2 Architecture Endpoints: Control Bot, Worker Pool, Runners, Shadow Mode, Confirmations ──
+
+pub async fn control_bot_status(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    let status = state.runner.control_bot.status().await;
+    (StatusCode::OK, Json(serde_json::to_value(status).unwrap()))
+}
+
+pub async fn list_workers(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.runner.db.list_worker_bots().await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct UpsertWorkerBody {
+    pub alias: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub async fn upsert_worker(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<UpsertWorkerBody>,
+) -> impl IntoResponse {
+    match state
+        .runner
+        .db
+        .upsert_worker_bot(&body.alias, &body.token, body.enabled)
+        .await
+    {
+        Ok(_) => {
+            let _ = state.runner.worker_pool.restart_worker(&body.alias).await;
+            match state.runner.db.get_worker_bot(&body.alias).await {
+                Ok(Some(row)) => (StatusCode::OK, Json(serde_json::to_value(row).unwrap())),
+                _ => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))),
+            }
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TestWorkerBody {
+    pub token: String,
+}
+
+pub async fn test_worker_token(
+    State(state): State<Arc<DashboardState>>,
+    Json(body): Json<TestWorkerBody>,
+) -> impl IntoResponse {
+    match state.runner.worker_pool.test_token(&body.token).await {
+        Ok(me) => (StatusCode::OK, Json(serde_json::to_value(me).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn delete_worker(
+    State(state): State<Arc<DashboardState>>,
+    Path(alias): Path<String>,
+) -> impl IntoResponse {
+    match state.runner.db.delete_worker_bot(&alias).await {
+        Ok(deleted) => {
+            state.runner.worker_pool.reconcile().await;
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "deleted": deleted, "alias": alias })),
+            )
+        }
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct MigrateRunnerBody {
+    pub runner: String,
+    #[serde(default)]
+    pub confirmed_elevated: bool,
+}
+
+pub async fn migrate_script_runner(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<MigrateRunnerBody>,
+) -> impl IntoResponse {
+    let script = match state.runner.db.get_script(id).await {
+        Ok(Some(s)) => s,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Script #{id} not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    let target = body.runner.trim();
+    let caps = match parse_capabilities(&script.capabilities()) {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+    if let Err(err) = crate::sandbox::capabilities::validate_runner_and_capabilities(target, &caps) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        );
+    }
+
+    if let Some(alias) = target.strip_prefix("bot:") {
+        if state
+            .runner
+            .db
+            .get_worker_bot(alias)
+            .await
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Worker bot 'bot:{alias}' is not registered yet")
+                })),
+            );
+        }
+    }
+
+    if target == "userbot:active" && !body.confirmed_elevated {
+        return (
+            StatusCode::PRECONDITION_REQUIRED,
+            Json(serde_json::json!({
+                "error": "Elevated confirmation required for userbot:active (pass confirmed_elevated: true)",
+                "requires_confirmation": true
+            })),
+        );
+    }
+
+    let shadow_default = target == "userbot:active";
+    match state
+        .runner
+        .db
+        .set_script_runner(id, target, shadow_default, target == "userbot:active")
+        .await
+    {
+        Ok(updated) => (StatusCode::OK, Json(serde_json::to_value(updated).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ToggleShadowBody {
+    pub shadow_mode: bool,
+}
+
+pub async fn toggle_script_shadow(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<ToggleShadowBody>,
+) -> impl IntoResponse {
+    match state
+        .runner
+        .db
+        .set_script_shadow_mode(id, body.shadow_mode)
+        .await
+    {
+        Ok(updated) => (StatusCode::OK, Json(serde_json::to_value(updated).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn list_script_shadow_outputs(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match state.runner.db.list_shadow_outputs(Some(id), q.limit).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn list_all_shadow_outputs(
+    State(state): State<Arc<DashboardState>>,
+    Query(q): Query<LimitQuery>,
+) -> impl IntoResponse {
+    match state.runner.db.list_shadow_outputs(None, q.limit).await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn list_confirmations(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
+    match state.runner.db.list_pending_confirmations().await {
+        Ok(rows) => (StatusCode::OK, Json(serde_json::to_value(rows).unwrap())),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn approve_confirmation(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    let conf = match state.runner.db.get_confirmation(id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({ "error": format!("Confirmation #{id} not found") })),
+            );
+        }
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+    let _ = state.runner.db.resolve_confirmation(id, "approved").await;
+    match conf.kind.as_str() {
+        "activate_userbot_active" | "migrate_runner_active" => {
+            let _ = state
+                .runner
+                .db
+                .set_script_runner(conf.script_id, "userbot:active", true, true)
+                .await;
+            let _ = state.runner.approve_script(conf.script_id).await;
+        }
+        "delete_script_data" => {
+            let _ = crate::sandbox::db::SandboxDb::reset_script_db(
+                &state.runner.config.sandbox_db_dir,
+                conf.script_id,
+            );
+            let _ = state.runner.db.delete_script(conf.script_id).await;
+        }
+        _ => {}
+    }
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "approved": true, "id": id, "kind": conf.kind })),
+    )
+}
+
+pub async fn cancel_confirmation(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match state.runner.db.resolve_confirmation(id, "cancelled").await {
+        Ok(row) => (StatusCode::OK, Json(serde_json::to_value(row).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
         ),
     }

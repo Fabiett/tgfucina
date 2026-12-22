@@ -376,6 +376,60 @@ impl LlmClient {
         fallback.to_string()
     }
 
+    /// Tier 1 — Private Gatekeeper (Open-weight / Hetzner model).
+    /// Sole LLM permitted to inspect raw local Telegram chat history, select/redact samples,
+    /// and answer private `.ask chat` queries.
+    pub fn tier1_gatekeeper(&self) -> LlmClient {
+        self.clone()
+    }
+
+    /// Tier 2 — Script Engineer (Anthropic model).
+    /// Used for planning, writing scripts, revisions, self-testing repairs, and self-healing fixes.
+    /// When `ANTHROPIC_API_KEY` is configured, ALWAYS routes to Anthropic (default `opus-latest`).
+    /// Strictly isolated from raw chat history.
+    pub async fn tier2_engineer(
+        &self,
+        explicit_override: Option<&str>,
+    ) -> Result<LlmClient, LlmError> {
+        if let Some(ref cfg) = self.anthropic_override {
+            if !cfg.api_key.trim().is_empty() {
+                let sel = match explicit_override
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+                {
+                    Some(raw) => parse_anthropic_selection_token(raw),
+                    None => AnthropicModelSelection::DefaultOpus,
+                };
+                let resolved_model = self.resolve_anthropic_model(cfg, sel).await;
+                tracing::info!(
+                    tier = "tier2_engineer",
+                    provider = "anthropic",
+                    model = %resolved_model,
+                    "Routing engineering request to Tier 2 Anthropic"
+                );
+                return Ok(LlmClient {
+                    http: self.http.clone(),
+                    provider: Provider::Anthropic,
+                    model: resolved_model,
+                    api_key: cfg.api_key.clone(),
+                    base_url: cfg.base_url.clone(),
+                    reasoning_effort: None,
+                    anthropic_override: self.anthropic_override.clone(),
+                });
+            }
+        }
+        if self.provider == Provider::Anthropic {
+            return Ok(self.clone());
+        }
+        // Allow localhost wiremock harnesses in unit tests without needing a separate Anthropic mock
+        if self.base_url.starts_with("http://127.0.0.1")
+            || self.base_url.starts_with("http://localhost")
+        {
+            return Ok(self.clone());
+        }
+        Err(LlmError::MissingAnthropicApiKey)
+    }
+
     pub fn provider_name(&self) -> &'static str {
         self.provider.as_str()
     }

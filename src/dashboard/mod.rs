@@ -50,6 +50,17 @@ pub fn build_router(state: Arc<DashboardState>) -> Router {
         )
         .route("/api/scripts/{id}/revise", post(api::revise_script))
         .route("/api/scripts/{id}/import", post(api::import_script))
+        .route("/api/scripts/{id}/runner", post(api::migrate_script_runner))
+        .route("/api/scripts/{id}/shadow", post(api::toggle_script_shadow))
+        .route("/api/scripts/{id}/shadow-outputs", get(api::list_script_shadow_outputs))
+        .route("/api/shadow-outputs", get(api::list_all_shadow_outputs))
+        .route("/api/control-bot", get(api::control_bot_status))
+        .route("/api/workers", get(api::list_workers).post(api::upsert_worker))
+        .route("/api/workers/test", post(api::test_worker_token))
+        .route("/api/workers/{alias}", delete(api::delete_worker))
+        .route("/api/confirmations", get(api::list_confirmations))
+        .route("/api/confirmations/{id}/approve", post(api::approve_confirmation))
+        .route("/api/confirmations/{id}/cancel", post(api::cancel_confirmation))
         .route(
             "/api/scripts/{id}/scopes/{scope_id}",
             delete(api::delete_script_scope),

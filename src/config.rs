@@ -50,12 +50,24 @@ pub struct Config {
     pub llm_api_key: SecretString,
     pub llm_base_url: Option<String>,
     pub llm_reasoning_effort: Option<String>,
-    /// Optional secondary Anthropic configuration used ONLY when explicitly requested in a prompt or UI override.
+    /// Optional secondary Anthropic configuration (Tier 2 Script Engineer).
     pub anthropic_api_key: Option<SecretString>,
     pub anthropic_model: String,
     pub anthropic_sonnet_model: Option<String>,
     pub anthropic_haiku_model: Option<String>,
     pub anthropic_base_url: Option<String>,
+    /// Control Bot (Threaded DM Interface) token & optional explicit owner ID override.
+    pub control_bot_token: Option<SecretString>,
+    pub control_bot_owner_id: Option<i64>,
+    /// Optional Worker Bots seeded from env (`WORKER_BOTS=games:TOKEN1,news:TOKEN2`).
+    pub worker_bots_env: Vec<(String, SecretString)>,
+    /// Web search backend for `.ask web` (SearXNG primary, optional Brave/Tavily, DuckDuckGo Lite fallback).
+    pub searxng_url: Option<String>,
+    pub brave_search_api_key: Option<SecretString>,
+    pub tavily_api_key: Option<SecretString>,
+    /// Elevated safeguard ceilings for `userbot:active` scripts.
+    pub userbot_active_global_rate_limit_per_hour: i64,
+    pub userbot_active_default_cooldown_secs: i64,
     pub dashboard_bind: SocketAddr,
     pub dashboard_public_url: Option<String>,
     pub admin_user_ids: Vec<i64>,
@@ -183,6 +195,43 @@ impl Config {
             .map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty());
 
+        let control_bot_token = std::env::var("CONTROL_BOT_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+        let control_bot_owner_id = match std::env::var("CONTROL_BOT_OWNER_ID") {
+            Ok(v) if !v.trim().is_empty() => Some(
+                v.trim()
+                    .parse::<i64>()
+                    .with_context(|| format!("Invalid integer for CONTROL_BOT_OWNER_ID: {v}"))?,
+            ),
+            _ => None,
+        };
+        let worker_bots_env = parse_worker_bots_env(
+            &std::env::var("WORKER_BOTS").unwrap_or_default(),
+        )?;
+
+        let searxng_url = std::env::var("SEARXNG_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        let brave_search_api_key = std::env::var("BRAVE_SEARCH_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+        let tavily_api_key = std::env::var("TAVILY_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+
+        let userbot_active_global_rate_limit_per_hour =
+            env_parse("USERBOT_ACTIVE_GLOBAL_RATE_LIMIT_PER_HOUR", 60i64)?.clamp(5, 500);
+        let userbot_active_default_cooldown_secs =
+            env_parse("USERBOT_ACTIVE_DEFAULT_COOLDOWN_SECS", 5i64)?.clamp(1, 300);
+
         let dashboard_bind_str =
             std::env::var("DASHBOARD_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
         let dashboard_bind: SocketAddr = dashboard_bind_str
@@ -242,6 +291,14 @@ impl Config {
             anthropic_sonnet_model,
             anthropic_haiku_model,
             anthropic_base_url,
+            control_bot_token,
+            control_bot_owner_id,
+            worker_bots_env,
+            searxng_url,
+            brave_search_api_key,
+            tavily_api_key,
+            userbot_active_global_rate_limit_per_hour,
+            userbot_active_default_cooldown_secs,
             dashboard_bind,
             dashboard_public_url,
             admin_user_ids,
@@ -278,6 +335,14 @@ impl Config {
             anthropic_sonnet_model: None,
             anthropic_haiku_model: None,
             anthropic_base_url: None,
+            control_bot_token: None,
+            control_bot_owner_id: None,
+            worker_bots_env: vec![],
+            searxng_url: None,
+            brave_search_api_key: None,
+            tavily_api_key: None,
+            userbot_active_global_rate_limit_per_hour: 60,
+            userbot_active_default_cooldown_secs: 5,
             dashboard_bind: "127.0.0.1:0".parse().unwrap(),
             dashboard_public_url: None,
             admin_user_ids: vec![],
@@ -361,6 +426,29 @@ pub fn parse_admin_ids(raw: &str) -> Result<Vec<i64>> {
         }
     }
     Ok(ids)
+}
+
+fn parse_worker_bots_env(raw: &str) -> Result<Vec<(String, SecretString)>> {
+    let mut out = Vec::new();
+    for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let Some((alias_raw, token_raw)) = entry.split_once(':') else {
+            bail!("Invalid WORKER_BOTS entry (expected alias:token)");
+        };
+        let alias = alias_raw.trim().to_lowercase();
+        let token = token_raw.trim();
+        if alias.is_empty()
+            || !alias
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            bail!("Invalid worker bot alias '{alias}' (allowed: a-z, 0-9, _, -)");
+        }
+        if token.is_empty() {
+            bail!("Empty token for worker bot alias '{alias}'");
+        }
+        out.push((alias, SecretString::new(token.to_string())));
+    }
+    Ok(out)
 }
 
 fn env_parse<T: std::str::FromStr>(name: &str, default: T) -> Result<T>

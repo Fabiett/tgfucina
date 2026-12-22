@@ -55,8 +55,30 @@ pub struct ScriptRow {
     pub consecutive_errors: i64,
     pub last_run_at: Option<String>,
     pub next_run_at: Option<String>,
+    #[serde(default = "default_runner_str")]
+    pub runner: String,
+    #[serde(default)]
+    pub shadow_mode: i64,
+    #[serde(default)]
+    pub active_confirmed_at: Option<String>,
+    #[serde(default = "default_rate_limit_per_hour")]
+    pub rate_limit_per_hour: i64,
+    #[serde(default = "default_cooldown_secs")]
+    pub cooldown_secs: i64,
     pub created_at: String,
     pub updated_at: String,
+}
+
+fn default_runner_str() -> String {
+    "userbot:silent".to_string()
+}
+
+fn default_rate_limit_per_hour() -> i64 {
+    30
+}
+
+fn default_cooldown_secs() -> i64 {
+    5
 }
 
 impl ScriptRow {
@@ -68,6 +90,14 @@ impl ScriptRow {
         self.capabilities()
             .iter()
             .any(|c| c.eq_ignore_ascii_case(cap))
+    }
+
+    pub fn is_shadow(&self) -> bool {
+        self.shadow_mode != 0
+    }
+
+    pub fn worker_alias(&self) -> Option<&str> {
+        self.runner.strip_prefix("bot:")
     }
 }
 
@@ -109,6 +139,62 @@ pub struct ProposalRow {
     pub script_id: Option<i64>,
     pub pending_context_json: Option<String>,
     pub context_consent_status: String,
+    #[serde(default = "default_runner_str")]
+    pub target_runner: String,
+    #[serde(default)]
+    pub origin_msg_id: Option<i64>,
+    #[serde(default)]
+    pub sanitized_context_json: Option<String>,
+    #[serde(default)]
+    pub control_topic_id: Option<i64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct WorkerBotRow {
+    pub id: i64,
+    pub alias: String,
+    #[serde(skip_serializing)]
+    pub token: String,
+    pub bot_user_id: Option<i64>,
+    pub username: Option<String>,
+    pub display_name: Option<String>,
+    pub enabled: i64,
+    pub status: String,
+    pub last_error: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ControlBotTopicRow {
+    pub topic_key: String,
+    pub thread_id: i64,
+    pub title: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ShadowOutputRow {
+    pub id: i64,
+    pub script_id: i64,
+    pub run_id: Option<i64>,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub action_kind: String,
+    pub payload_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct PendingConfirmationRow {
+    pub id: i64,
+    pub kind: String,
+    pub script_id: i64,
+    pub payload_json: String,
+    pub control_msg_id: Option<i64>,
+    pub status: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -435,18 +521,27 @@ impl Db {
     pub async fn create_script(&self, new: &NewScript) -> Result<ScriptRow> {
         let now = Utc::now().to_rfc3339();
         let caps_json = serde_json::to_string(&new.capabilities)?;
+        let initial_runner = if new.capabilities.iter().any(|c| {
+            c.eq_ignore_ascii_case("send_message") || c.eq_ignore_ascii_case("react")
+        }) {
+            "userbot:active"
+        } else {
+            "userbot:silent"
+        };
         let res = sqlx::query(
             r#"
             INSERT INTO scripts (
                 name, description, prompt, code, version, status,
                 chat_id, thread_id, trigger_kind, cron_expr, match_regex,
                 capabilities_json, max_writes_per_run, consecutive_errors,
+                runner, shadow_mode,
                 created_at, updated_at
             ) VALUES (
                 ?1, ?2, ?3, ?4, 1, 'draft',
                 ?5, ?6, ?7, ?8, ?9,
                 ?10, ?11, 0,
-                ?12, ?12
+                ?12, 0,
+                ?13, ?13
             )
             "#,
         )
@@ -461,6 +556,7 @@ impl Db {
         .bind(&new.match_regex)
         .bind(&caps_json)
         .bind(new.max_writes_per_run)
+        .bind(initial_runner)
         .bind(&now)
         .execute(&self.pool)
         .await?;
@@ -1736,6 +1832,508 @@ impl Db {
             .execute(&self.pool)
             .await?;
         Ok(res.rows_affected())
+    }
+
+    // ── v2 Architecture Helpers: Names, Runners, Shadow Mode, Workers, Control Topics, Confirmations ──
+
+    pub async fn get_script_by_name(&self, name: &str) -> Result<Option<ScriptRow>> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let row = sqlx::query_as::<_, ScriptRow>(
+            "SELECT * FROM scripts WHERE LOWER(name) = LOWER(?1) ORDER BY id ASC LIMIT 1",
+        )
+        .bind(trimmed)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn ensure_unique_script_name(&self, base: &str) -> Result<String> {
+        let clean: String = base
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let slug = clean.trim_matches('-').to_string();
+        let candidate_base = if slug.is_empty() {
+            "script".to_string()
+        } else {
+            slug
+        };
+        if self.get_script_by_name(&candidate_base).await?.is_none() {
+            return Ok(candidate_base);
+        }
+        for n in 2..=999 {
+            let cand = format!("{candidate_base}-{n}");
+            if self.get_script_by_name(&cand).await?.is_none() {
+                return Ok(cand);
+            }
+        }
+        Ok(format!("{candidate_base}-{}", Utc::now().timestamp()))
+    }
+
+    pub async fn list_active_scripts_for_scope_and_runner(
+        &self,
+        chat_id: i64,
+        thread_id: i64,
+        runner_filter: &str,
+    ) -> Result<Vec<ScriptRow>> {
+        let rows = if runner_filter == "userbot:*" {
+            sqlx::query_as::<_, ScriptRow>(
+                r#"
+                SELECT DISTINCT s.*
+                FROM scripts s
+                INNER JOIN script_scopes sc ON sc.script_id = s.id
+                WHERE s.status = 'active'
+                  AND s.runner IN ('userbot:silent', 'userbot:active')
+                  AND sc.chat_id = ?1
+                  AND (sc.thread_id IS NULL OR sc.thread_id = ?2)
+                  AND s.trigger_kind IN ('on_message', 'hybrid')
+                ORDER BY s.id ASC
+                "#,
+            )
+            .bind(chat_id)
+            .bind(thread_id)
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, ScriptRow>(
+                r#"
+                SELECT DISTINCT s.*
+                FROM scripts s
+                INNER JOIN script_scopes sc ON sc.script_id = s.id
+                WHERE s.status = 'active'
+                  AND s.runner = ?3
+                  AND sc.chat_id = ?1
+                  AND (sc.thread_id IS NULL OR sc.thread_id = ?2)
+                  AND s.trigger_kind IN ('on_message', 'hybrid')
+                ORDER BY s.id ASC
+                "#,
+            )
+            .bind(chat_id)
+            .bind(thread_id)
+            .bind(runner_filter)
+            .fetch_all(&self.pool)
+            .await?
+        };
+        Ok(rows)
+    }
+
+    pub async fn is_scope_whitelisted(
+        &self,
+        script_id: i64,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<bool> {
+        let row: Option<(i64,)> = sqlx::query_as(
+            r#"
+            SELECT 1
+            FROM script_scopes
+            WHERE script_id = ?1
+              AND chat_id = ?2
+              AND (thread_id IS NULL OR (?3 IS NOT NULL AND thread_id = ?3))
+            LIMIT 1
+            "#,
+        )
+        .bind(script_id)
+        .bind(chat_id)
+        .bind(thread_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn set_script_runner(
+        &self,
+        script_id: i64,
+        runner: &str,
+        shadow_mode: bool,
+        active_confirmed: bool,
+    ) -> Result<ScriptRow> {
+        let now = Utc::now().to_rfc3339();
+        let confirmed_at = if active_confirmed {
+            Some(now.clone())
+        } else {
+            None
+        };
+        sqlx::query(
+            r#"
+            UPDATE scripts
+            SET runner = ?1,
+                shadow_mode = ?2,
+                active_confirmed_at = COALESCE(?3, active_confirmed_at),
+                updated_at = ?4
+            WHERE id = ?5
+            "#,
+        )
+        .bind(runner)
+        .bind(if shadow_mode { 1i64 } else { 0i64 })
+        .bind(confirmed_at)
+        .bind(&now)
+        .bind(script_id)
+        .execute(&self.pool)
+        .await?;
+
+        self.get_script(script_id)
+            .await?
+            .with_context(|| format!("Script #{script_id} not found"))
+    }
+
+    pub async fn set_script_shadow_mode(&self, script_id: i64, shadow: bool) -> Result<ScriptRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE scripts SET shadow_mode = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(if shadow { 1i64 } else { 0i64 })
+            .bind(&now)
+            .bind(script_id)
+            .execute(&self.pool)
+            .await?;
+        self.get_script(script_id)
+            .await?
+            .with_context(|| format!("Script #{script_id} not found"))
+    }
+
+    pub async fn set_proposal_v2_meta(
+        &self,
+        proposal_id: i64,
+        target_runner: &str,
+        origin_msg_id: Option<i64>,
+        control_topic_id: Option<i64>,
+    ) -> Result<ProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE proposals
+            SET target_runner = ?1,
+                origin_msg_id = COALESCE(?2, origin_msg_id),
+                control_topic_id = COALESCE(?3, control_topic_id),
+                updated_at = ?4
+            WHERE id = ?5
+            "#,
+        )
+        .bind(target_runner)
+        .bind(origin_msg_id)
+        .bind(control_topic_id)
+        .bind(&now)
+        .bind(proposal_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_proposal(proposal_id)
+            .await?
+            .with_context(|| format!("Proposal #{proposal_id} not found"))
+    }
+
+    pub async fn set_proposal_sanitized_context(
+        &self,
+        proposal_id: i64,
+        sanitized_json: Option<&str>,
+        consent_status: &str,
+    ) -> Result<ProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE proposals
+            SET sanitized_context_json = ?1,
+                context_consent_status = ?2,
+                updated_at = ?3
+            WHERE id = ?4
+            "#,
+        )
+        .bind(sanitized_json)
+        .bind(consent_status)
+        .bind(&now)
+        .bind(proposal_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_proposal(proposal_id)
+            .await?
+            .with_context(|| format!("Proposal #{proposal_id} not found"))
+    }
+
+    // ── Worker Bots ──────────────────────────────────────────────────────
+
+    pub async fn list_worker_bots(&self) -> Result<Vec<WorkerBotRow>> {
+        let rows = sqlx::query_as::<_, WorkerBotRow>(
+            "SELECT * FROM worker_bots ORDER BY alias ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn get_worker_bot(&self, alias: &str) -> Result<Option<WorkerBotRow>> {
+        let row = sqlx::query_as::<_, WorkerBotRow>(
+            "SELECT * FROM worker_bots WHERE LOWER(alias) = LOWER(?1)",
+        )
+        .bind(alias.trim())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn upsert_worker_bot(
+        &self,
+        alias: &str,
+        token: &str,
+        enabled: bool,
+    ) -> Result<WorkerBotRow> {
+        let clean = alias.trim().to_lowercase();
+        if clean.is_empty()
+            || !clean
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            bail!("Invalid worker bot alias '{alias}'");
+        }
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO worker_bots (alias, token, enabled, status, created_at, updated_at)
+            VALUES (?1, ?2, ?3, 'stopped', ?4, ?4)
+            ON CONFLICT(alias) DO UPDATE SET
+                token = CASE WHEN length(excluded.token) > 0 THEN excluded.token ELSE worker_bots.token END,
+                enabled = excluded.enabled,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(&clean)
+        .bind(token.trim())
+        .bind(if enabled { 1i64 } else { 0i64 })
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        self.get_worker_bot(&clean)
+            .await?
+            .context("Upserted worker bot missing")
+    }
+
+    pub async fn update_worker_bot_runtime(
+        &self,
+        alias: &str,
+        bot_user_id: Option<i64>,
+        username: Option<&str>,
+        display_name: Option<&str>,
+        status: &str,
+        last_error: Option<&str>,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE worker_bots
+            SET bot_user_id = COALESCE(?1, bot_user_id),
+                username = COALESCE(?2, username),
+                display_name = COALESCE(?3, display_name),
+                status = ?4,
+                last_error = ?5,
+                updated_at = ?6
+            WHERE LOWER(alias) = LOWER(?7)
+            "#,
+        )
+        .bind(bot_user_id)
+        .bind(username)
+        .bind(display_name)
+        .bind(status)
+        .bind(last_error)
+        .bind(&now)
+        .bind(alias)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete_worker_bot(&self, alias: &str) -> Result<bool> {
+        let res = sqlx::query("DELETE FROM worker_bots WHERE LOWER(alias) = LOWER(?1)")
+            .bind(alias.trim())
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // ── Control Bot DM Topics ────────────────────────────────────────────
+
+    pub async fn get_control_topic(&self, topic_key: &str) -> Result<Option<ControlBotTopicRow>> {
+        let row = sqlx::query_as::<_, ControlBotTopicRow>(
+            "SELECT * FROM control_bot_topics WHERE topic_key = ?1",
+        )
+        .bind(topic_key)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_control_topics(&self) -> Result<Vec<ControlBotTopicRow>> {
+        let rows = sqlx::query_as::<_, ControlBotTopicRow>(
+            "SELECT * FROM control_bot_topics ORDER BY topic_key ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn upsert_control_topic(
+        &self,
+        topic_key: &str,
+        thread_id: i64,
+        title: &str,
+    ) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO control_bot_topics (topic_key, thread_id, title, updated_at)
+            VALUES (?1, ?2, ?3, ?4)
+            ON CONFLICT(topic_key) DO UPDATE SET
+                thread_id = excluded.thread_id,
+                title = excluded.title,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(topic_key)
+        .bind(thread_id)
+        .bind(title)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    // ── Shadow Outputs ───────────────────────────────────────────────────
+
+    pub async fn record_shadow_output(
+        &self,
+        script_id: i64,
+        run_id: Option<i64>,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        action_kind: &str,
+        payload_json: &str,
+    ) -> Result<i64> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            INSERT INTO shadow_outputs (script_id, run_id, chat_id, thread_id, action_kind, payload_json, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+        )
+        .bind(script_id)
+        .bind(run_id)
+        .bind(chat_id)
+        .bind(thread_id)
+        .bind(action_kind)
+        .bind(payload_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn list_shadow_outputs(
+        &self,
+        script_id: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<ShadowOutputRow>> {
+        let lim = limit.clamp(1, 200);
+        let rows = match script_id {
+            Some(sid) => {
+                sqlx::query_as::<_, ShadowOutputRow>(
+                    "SELECT * FROM shadow_outputs WHERE script_id = ?1 ORDER BY id DESC LIMIT ?2",
+                )
+                .bind(sid)
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_as::<_, ShadowOutputRow>(
+                    "SELECT * FROM shadow_outputs ORDER BY id DESC LIMIT ?1",
+                )
+                .bind(lim)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
+        Ok(rows)
+    }
+
+    // ── Pending Owner Confirmations ──────────────────────────────────────
+
+    pub async fn create_confirmation(
+        &self,
+        kind: &str,
+        script_id: i64,
+        payload_json: &str,
+    ) -> Result<PendingConfirmationRow> {
+        let now = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            INSERT INTO pending_confirmations (kind, script_id, payload_json, status, created_at, updated_at)
+            VALUES (?1, ?2, ?3, 'pending', ?4, ?4)
+            "#,
+        )
+        .bind(kind)
+        .bind(script_id)
+        .bind(payload_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        let id = res.last_insert_rowid();
+        self.get_confirmation(id)
+            .await?
+            .context("Created confirmation missing")
+    }
+
+    pub async fn get_confirmation(&self, id: i64) -> Result<Option<PendingConfirmationRow>> {
+        let row = sqlx::query_as::<_, PendingConfirmationRow>(
+            "SELECT * FROM pending_confirmations WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_pending_confirmations(&self) -> Result<Vec<PendingConfirmationRow>> {
+        let rows = sqlx::query_as::<_, PendingConfirmationRow>(
+            "SELECT * FROM pending_confirmations WHERE status = 'pending' ORDER BY id DESC LIMIT 50",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn set_confirmation_msg_id(&self, id: i64, msg_id: i64) -> Result<()> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE pending_confirmations SET control_msg_id = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(msg_id)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn resolve_confirmation(
+        &self,
+        id: i64,
+        status: &str,
+    ) -> Result<PendingConfirmationRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE pending_confirmations SET status = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(status)
+            .bind(&now)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        self.get_confirmation(id)
+            .await?
+            .with_context(|| format!("Confirmation #{id} not found"))
     }
 }
 

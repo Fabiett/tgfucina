@@ -1,5 +1,6 @@
 pub mod commands;
 pub mod config;
+pub mod control_bot;
 pub mod dashboard;
 pub mod db;
 pub mod format;
@@ -10,3 +11,5 @@ pub mod runner;
 pub mod sandbox;
 pub mod scheduler;
 pub mod tg;
+pub mod web_search;
+pub mod worker_pool;

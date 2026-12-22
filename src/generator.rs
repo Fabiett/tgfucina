@@ -34,7 +34,9 @@ Reply with ONLY a valid JSON object matching this exact schema (no markdown fenc
   "storage": "None, KV store, or isolated per-script SQLite DB (describe tables briefly)",
   "actions": "What stamped bot messages (prefixed with ⚒️ tgfucina) or emoji reactions it sends",
   "ai_cost": "None (pure deterministic JS) — or explain explicit runtime llm.complete() usage if genuinely required",
-  "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"],
+  "capabilities": ["read_history", "send_message", "react", "notify_owner", "kv_storage", "db_storage", "llm_call"],
+  "recommended_runner": "userbot:silent | userbot:active | bot:<alias>",
+  "risk_summary": "1 concise sentence summarizing triggers, public actions, and risks (especially if userbot:active)",
   "retrieval_plan": {
     "reason": "1 concise sentence explaining what real group message examples would help implement/test this accurately (or empty string if none needed)",
     "queries": ["up to 4 short Telegram search keywords/hashtags/commands like '#Countryle', 'Guessed in', '!scores'"],
@@ -320,6 +322,10 @@ pub struct NaturalProposalSpec {
     #[serde(default)]
     pub capabilities: Vec<String>,
     #[serde(default)]
+    pub recommended_runner: Option<String>,
+    #[serde(default)]
+    pub risk_summary: Option<String>,
+    #[serde(default)]
     pub retrieval_plan: Option<RetrievalPlanSpec>,
 }
 
@@ -452,7 +458,7 @@ pub async fn create_script_proposal(
     prompt: &str,
     replied_msg: Option<&TgMessage>,
 ) -> Result<ProposalResult> {
-    let active_llm = llm.resolve_for_prompt(prompt, None).await?;
+    let active_llm = llm.tier2_engineer(None).await?;
     let scope_desc = format_scope_context(db, chat_id, thread_id).await?;
     let reply_block = format_reply_context(replied_msg);
     let user_msg = format!(
@@ -575,7 +581,7 @@ pub async fn steer_script_proposal(
         content: steer_msg,
     });
 
-    let active_llm = llm.resolve_for_prompt(steering_note, None).await?;
+    let active_llm = llm.tier2_engineer(None).await?;
     let (spec, _trace_ids) = call_proposal_llm(
         db,
         &active_llm,
@@ -813,7 +819,7 @@ pub async fn implement_proposal(
     );
 
     let approved_fixtures = approved_proposal_fixtures(&proposal);
-    let active_llm = llm.resolve_for_prompt(&combined_prompt, None).await?;
+    let active_llm = llm.tier2_engineer(None).await?;
     let res = synthesize_and_verify_with_harness(
         db,
         &active_llm,
@@ -844,9 +850,24 @@ pub async fn implement_proposal(
     let warnings = crate::sandbox::capabilities::capability_warnings(&caps_set);
     let canonical_caps: Vec<String> = caps_set.iter().map(|c| c.as_str().to_string()).collect();
 
+    let unique_name = db.ensure_unique_script_name(&sanitize_name(&spec.name)).await?;
+    let target_runner = proposal.target_runner.trim();
+    let effective_runner = if target_runner.is_empty() {
+        if caps_set.contains(&crate::sandbox::capabilities::Capability::SendMessage)
+            || caps_set.contains(&crate::sandbox::capabilities::Capability::React)
+        {
+            "userbot:active"
+        } else {
+            "userbot:silent"
+        }
+    } else {
+        target_runner
+    };
+    let shadow_default = effective_runner == "userbot:active";
+
     let script = db
         .create_script(&NewScript {
-            name: sanitize_name(&spec.name),
+            name: unique_name,
             description: spec.description.trim().to_string(),
             prompt: combined_prompt,
             code: spec.code,
@@ -858,6 +879,9 @@ pub async fn implement_proposal(
             capabilities: canonical_caps,
             max_writes_per_run: default_max_writes as i64,
         })
+        .await?;
+    let script = db
+        .set_script_runner(script.id, effective_runner, shadow_default, false)
         .await?;
 
     let report_json = serde_json::to_string(&harness).ok();
@@ -1015,7 +1039,7 @@ pub async fn revise_existing_script(
         inst = instruction
     );
 
-    let active_llm = llm.resolve_for_prompt(instruction, None).await?;
+    let active_llm = llm.tier2_engineer(None).await?;
     let (spec, harness, _trace_ids) = synthesize_and_verify_with_harness(
         db,
         &active_llm,
@@ -1219,6 +1243,11 @@ async fn synthesize_and_verify_with_harness(
             consecutive_errors: 0,
             last_run_at: None,
             next_run_at: None,
+            runner: "userbot:active".into(),
+            shadow_mode: 0,
+            active_confirmed_at: None,
+            rate_limit_per_hour: 30,
+            cooldown_secs: 5,
             created_at: now.clone(),
             updated_at: now,
         };
@@ -1318,9 +1347,10 @@ pub async fn diagnose_error_and_propose_fix(
         code = script.code,
     );
 
+    let tier2 = llm.tier2_engineer(None).await?;
     let (spec, trace_ids) = call_fix_diagnosis_llm(
         db,
-        llm,
+        &tier2,
         "error_diagnose",
         Some(script.id),
         "fix",
@@ -1406,7 +1436,7 @@ pub async fn steer_fix_proposal(
         ),
     });
 
-    let active_llm = llm.resolve_for_prompt(steering_note, None).await?;
+    let active_llm = llm.tier2_engineer(None).await?;
     let (spec, _trace_ids) = call_fix_diagnosis_llm(
         db,
         &active_llm,
@@ -1487,6 +1517,12 @@ pub async fn accept_and_apply_fix_proposal(
         candidate.code = current_code.clone();
         candidate.capabilities_json =
             serde_json::to_string(&current_caps).unwrap_or_else(|_| "[]".into());
+        if current_caps.iter().any(|c| {
+            c.eq_ignore_ascii_case("send_message") || c.eq_ignore_ascii_case("react")
+        }) && candidate.runner == "userbot:silent"
+        {
+            candidate.runner = "userbot:active".into();
+        }
 
         let h_started = Instant::now();
         let mut report =
@@ -2983,11 +3019,19 @@ async fn format_scope_one_line(db: &Db, chat_id: i64, thread_id: Option<i64>) ->
 // ── Proposal Group-Message Discovery & Explicit Consent Gate ─────────────
 
 /// Parses pending or approved sample messages stored on a proposal row.
+/// Prefers Tier 1 sanitized samples (`sanitized_context_json`) over raw `pending_context_json`
+/// so Tier 2 (Anthropic) never receives unredacted chat content.
 pub fn parse_proposal_context_samples(proposal: &ProposalRow) -> Vec<ContextSampleMessage> {
     proposal
-        .pending_context_json
+        .sanitized_context_json
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok())
+        .or_else(|| {
+            proposal
+                .pending_context_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+        })
         .unwrap_or_default()
 }
 
@@ -3364,10 +3408,404 @@ pub async fn approve_proposal_context(
         bail!("No pending group sample messages found to approve on Proposal #{proposal_id}");
     }
     let json = serde_json::to_string(&samples)?;
+    let _ = db
+        .set_proposal_sanitized_context(proposal_id, Some(&json), "approved")
+        .await?;
     let updated = db
         .set_proposal_context(proposal_id, Some(&json), "approved")
         .await?;
     Ok((updated, samples))
+}
+
+/// Tier 1 Private Gatekeeper: evaluates raw local group messages on the private Hetzner/open
+/// model, selects the minimal representative set, redacts sensitive personal details (names,
+/// emails, phones, secrets/IBANs), and stores the sanitized preview awaiting explicit owner
+/// approval before Tier 2 (Anthropic) ever sees them.
+pub async fn discover_and_sanitize_samples_tier1(
+    db: &Db,
+    tg: &Arc<dyn TgGateway>,
+    llm: &LlmClient,
+    proposal_id: i64,
+    explicit_scope: Option<ScriptScope>,
+    extra_query: Option<&str>,
+) -> Result<(ProposalRow, Vec<ContextSampleMessage>, Vec<String>)> {
+    let (proposal, raw_samples) = discover_relevant_group_samples_for_proposal(
+        db,
+        tg,
+        proposal_id,
+        explicit_scope.map(|s| vec![s]),
+        extra_query,
+    )
+    .await?;
+    if raw_samples.is_empty() {
+        return Ok((proposal, Vec::new(), Vec::new()));
+    }
+
+    // 1. Deterministic regex redaction pass (defense-in-depth before & after Tier 1 LLM)
+    let mut name_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut sanitized: Vec<ContextSampleMessage> = Vec::new();
+    let mut redactions: Vec<String> = Vec::new();
+
+    for mut sample in raw_samples.clone() {
+        let orig_sender = sample.sender_name.clone();
+        let next_idx = name_map.len() + 1;
+        let alias = name_map
+            .entry(orig_sender.clone())
+            .or_insert_with(|| format!("User{next_idx}"))
+            .clone();
+        if orig_sender != alias {
+            sample.sender_name = alias;
+            if !redactions.contains(&"sender_names".to_string()) {
+                redactions.push("sender_names".to_string());
+            }
+        }
+        if sample.sender_username.take().is_some()
+            && !redactions.contains(&"usernames".to_string())
+        {
+            redactions.push("usernames".to_string());
+        }
+        let (clean_text, text_hits) = redact_sensitive_text(&sample.text);
+        sample.text = clean_text;
+        for h in text_hits {
+            if !redactions.contains(&h) {
+                redactions.push(h);
+            }
+        }
+        sanitized.push(sample);
+    }
+
+    // 2. Tier 1 Private Gatekeeper (Hetzner / Open model) selects minimal representative subset
+    //    and performs semantic redaction of any remaining sensitive details.
+    let tier1 = llm.tier1_gatekeeper();
+    if tier1.has_api_key() {
+        let preview_json = serde_json::to_string(
+            &sanitized
+                .iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "msg_id": s.msg_id,
+                        "sender": s.sender_name,
+                        "text": s.text,
+                    })
+                })
+                .collect::<Vec<_>>(),
+        )
+        .unwrap_or_default();
+        let req = LlmRequest {
+            system_prompt: "You are tgfucina Tier 1 Private Gatekeeper. Given local Telegram sample messages, pick the minimal representative subset (2 to 6 messages) that preserves exact message formats, emojis, numbers, and edge cases while redacting any remaining personal names, addresses, phone numbers, emails, or secrets with [REDACTED]. Return ONLY JSON: {\"selected_msg_ids\":[...],\"sanitized_texts\":{\"<msg_id>\":\"...\"},\"redactions\":[\"...\"]}.".into(),
+            messages: vec![ChatTurn {
+                role: Role::User,
+                content: format!(
+                    "Proposal context:\n{}\n\nCandidate messages:\n{}",
+                    truncate_chars(&proposal.proposal_markdown, 800),
+                    preview_json
+                ),
+            }],
+            temperature: 0.1,
+            max_output_tokens: 1400,
+            json_mode: true,
+        };
+        let started = Instant::now();
+        if let Ok(resp) = tier1.complete(&req).await {
+            let _ = db
+                .record_build_trace(&NewBuildTrace {
+                    entity_kind: "proposal".into(),
+                    entity_id: Some(proposal_id),
+                    stage: "tier1_gatekeeper_sanitize".into(),
+                    status: "ok".into(),
+                    provider: Some(tier1.provider_name().into()),
+                    model: Some(tier1.model_name().into()),
+                    duration_ms: started.elapsed().as_millis() as i64,
+                    tokens: resp.total_tokens as i64,
+                    reasoning_text: resp.reasoning.unwrap_or_default(),
+                    log_text: truncate_chars(&resp.text, 1200),
+                })
+                .await;
+
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(extract_json_object(&resp.text)) {
+                if let Some(ids) = val.get("selected_msg_ids").and_then(|v| v.as_array()) {
+                    let chosen: Vec<i32> = ids
+                        .iter()
+                        .filter_map(|x| x.as_i64().map(|n| n as i32))
+                        .collect();
+                    if !chosen.is_empty() {
+                        sanitized.retain(|s| chosen.contains(&s.msg_id));
+                    }
+                }
+                if let Some(map) = val.get("sanitized_texts").and_then(|v| v.as_object()) {
+                    for s in &mut sanitized {
+                        if let Some(t) = map.get(&s.msg_id.to_string()).and_then(|v| v.as_str()) {
+                            let (clean, _) = redact_sensitive_text(t);
+                            s.text = clean;
+                        }
+                    }
+                }
+                if let Some(reds) = val.get("redactions").and_then(|v| v.as_array()) {
+                    for r in reds.iter().filter_map(|v| v.as_str()) {
+                        let clean = r.trim().to_string();
+                        if !clean.is_empty() && !redactions.contains(&clean) {
+                            redactions.push(clean);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    sanitized.truncate(6);
+    let json = serde_json::to_string(&sanitized)?;
+    let updated = db
+        .set_proposal_sanitized_context(proposal_id, Some(&json), "awaiting_confirmation")
+        .await?;
+    Ok((updated, sanitized, redactions))
+}
+
+/// Deterministic defense-in-depth redaction for emails, phones, IBANs, and API tokens.
+pub fn redact_sensitive_text(input: &str) -> (String, Vec<String>) {
+    let mut out = input.to_string();
+    let mut hits = Vec::new();
+
+    if let Ok(re) = Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}\b") {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, "[REDACTED_EMAIL]").to_string();
+            hits.push("emails".to_string());
+        }
+    }
+    if let Ok(re) = Regex::new(r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|[0-9]{8,11}:[A-Za-z0-9_-]{30,})\b") {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, "[REDACTED_TOKEN]").to_string();
+            hits.push("tokens".to_string());
+        }
+    }
+    if let Ok(re) = Regex::new(r"\b[A-Z]{2}\d{2}[A-Z0-9]{11,26}\b") {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, "[REDACTED_IBAN]").to_string();
+            hits.push("ibans".to_string());
+        }
+    }
+    if let Ok(re) = Regex::new(r"(?:\+\d{1,3}[\s.-]?)?\b\d{3}[\s.-]?\d{3}[\s.-]?\d{4}\b") {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, "[REDACTED_PHONE]").to_string();
+            hits.push("phones".to_string());
+        }
+    }
+    (out, hits)
+}
+
+/// Multi-source read-only `.ask` scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AskScope {
+    Auto,
+    Chat,
+    Script(String),
+    Db(String),
+    Web,
+}
+
+impl AskScope {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Chat => "chat".into(),
+            Self::Script(n) => format!("script:{n}"),
+            Self::Db(n) => format!("db:{n}"),
+            Self::Web => "web".into(),
+        }
+    }
+}
+
+/// Executes a strictly read-only multi-source `.ask` across `chat` (Tier 1 Hetzner),
+/// `script <name>`, `db <name>`, `web` (SearXNG / Brave / Tavily / DDG Lite), or `auto` routing.
+#[allow(clippy::too_many_arguments)]
+pub async fn ask_multi_source(
+    db: &Db,
+    llm: &LlmClient,
+    tg: Option<Arc<dyn TgGateway>>,
+    web_search: &crate::web_search::WebSearchClient,
+    limits: &SandboxLimits,
+    scope: AskScope,
+    question: &str,
+    chat_id: Option<i64>,
+    thread_id: Option<i64>,
+) -> Result<(String, AskResult)> {
+    let q = question.trim();
+    if q.is_empty() {
+        bail!("Question must not be empty");
+    }
+
+    // Resolve Auto scope deterministically by intent
+    let resolved = match scope {
+        AskScope::Auto => infer_ask_scope(db, q).await,
+        other => other,
+    };
+
+    match resolved {
+        AskScope::Web => {
+            let started = Instant::now();
+            let search_out = web_search.search(q, 6).await?;
+            let tier1 = llm.tier1_gatekeeper();
+            let context = if search_out.hits.is_empty() {
+                "No web search results found.".to_string()
+            } else {
+                search_out
+                    .hits
+                    .iter()
+                    .enumerate()
+                    .map(|(i, h)| {
+                        format!(
+                            "[{}] {} — {}\n{}",
+                            i + 1,
+                            h.title,
+                            h.url,
+                            h.snippet
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+
+            let req = LlmRequest {
+                system_prompt: "You answer the user's question concisely using the provided live web search results. Cite sources inline using their URLs or titles. Reply in the same language as the question.".into(),
+                messages: vec![ChatTurn {
+                    role: Role::User,
+                    content: format!("Question: {q}\n\nWeb search results ({}):\n{context}", search_out.backend),
+                }],
+                temperature: 0.2,
+                max_output_tokens: 1200,
+                json_mode: false,
+            };
+            let resp = tier1.complete(&req).await?;
+            let duration_ms = started.elapsed().as_millis() as i64;
+            let trace_id = db
+                .record_build_trace(&NewBuildTrace {
+                    entity_kind: "ask".into(),
+                    entity_id: None,
+                    stage: "ask_web".into(),
+                    status: "ok".into(),
+                    provider: Some(tier1.provider_name().into()),
+                    model: Some(tier1.model_name().into()),
+                    duration_ms,
+                    tokens: resp.total_tokens as i64,
+                    reasoning_text: resp.reasoning.clone().unwrap_or_default(),
+                    log_text: format!(
+                        "Web search ({}) for '{}' returned {} hits",
+                        search_out.backend,
+                        truncate_chars(q, 80),
+                        search_out.hits.len()
+                    ),
+                })
+                .await
+                .unwrap_or(0);
+            Ok((
+                format!("web ({})", search_out.backend),
+                AskResult {
+                    question: q.to_string(),
+                    focused_script_ids: Vec::new(),
+                    answer: resp.text.trim().to_string(),
+                    reasoning: resp.reasoning.unwrap_or_default(),
+                    trace_id: Some(trace_id),
+                    tool_calls: vec![AskToolCallLog {
+                        tool: format!("web_search:{}", search_out.backend),
+                        args_summary: truncate_chars(q, 80),
+                        result_summary: format!("{} hit(s)", search_out.hits.len()),
+                        duration_ms,
+                    }],
+                },
+            ))
+        }
+        AskScope::Script(ref name) => {
+            let script = db
+                .get_script_by_name(name)
+                .await?
+                .with_context(|| format!("Script '{name}' not found"))?;
+            let res = ask_about_scripts(
+                db,
+                &llm.tier1_gatekeeper(),
+                tg,
+                Some(script.id),
+                chat_id,
+                thread_id,
+                &format!("[Scope: script '{}'] {q}", script.name),
+                None,
+                limits,
+            )
+            .await?;
+            Ok((format!("script:{}", script.name), res))
+        }
+        AskScope::Db(ref name) => {
+            let script = db
+                .get_script_by_name(name)
+                .await?
+                .with_context(|| format!("Script '{name}' not found"))?;
+            let res = ask_about_scripts(
+                db,
+                &llm.tier1_gatekeeper(),
+                tg,
+                Some(script.id),
+                chat_id,
+                thread_id,
+                &format!(
+                    "[Scope: private DB of script '{}' (id={})] Use query_script_db with read-only SELECT queries to answer: {q}",
+                    script.name, script.id
+                ),
+                None,
+                limits,
+            )
+            .await?;
+            Ok((format!("db:{}", script.name), res))
+        }
+        AskScope::Chat | AskScope::Auto => {
+            let res = ask_about_scripts(
+                db,
+                &llm.tier1_gatekeeper(),
+                tg,
+                None,
+                chat_id,
+                thread_id,
+                &format!("[Scope: local Telegram chat history] {q}"),
+                None,
+                limits,
+            )
+            .await?;
+            Ok(("chat".into(), res))
+        }
+    }
+}
+
+async fn infer_ask_scope(db: &Db, question: &str) -> AskScope {
+    let low = question.to_lowercase();
+    let web_hints = [
+        "search the web",
+        "cerca sul web",
+        "su internet",
+        "online",
+        "latest news",
+        "ultime notizie",
+        "meteo",
+        "weather",
+        "prezzo",
+        "price of",
+        "release date",
+        "chi ha vinto",
+        "wikipedia",
+    ];
+    if web_hints.iter().any(|h| low.contains(h)) {
+        return AskScope::Web;
+    }
+
+    let db_hints = ["database", " db ", "tabella", "table", "punteggi", "scores", "rows", "righe", "quanti risultati", "leaderboard"];
+    if let Ok(scripts) = db.list_scripts().await {
+        for s in scripts {
+            let sname = s.name.to_lowercase();
+            if low.contains(&sname) {
+                if db_hints.iter().any(|h| low.contains(h)) {
+                    return AskScope::Db(s.name);
+                }
+                return AskScope::Script(s.name);
+            }
+        }
+    }
+    AskScope::Chat
 }
 
 /// Approves the previewed group messages AND immediately refines the proposal using
@@ -4500,5 +4938,145 @@ mod tests {
             .checks
             .iter()
             .any(|c| c.name == "real_samples:onMessage" && c.ok));
+    }
+
+    #[tokio::test]
+    async fn two_tier_privacy_firewall_redacts_samples_before_anthropic() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Tier 1 (Hetzner / Open-weight Private Gatekeeper) mock server
+        let tier1_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({
+                            "selected_msg_ids": [901],
+                            "sanitized_texts": {
+                                "901": "#Countryle 1770\nGuessed in 3 tries.\nContact [REDACTED_EMAIL] [REDACTED_PHONE]"
+                            },
+                            "redactions": ["emails", "phones", "sender_names"]
+                        }).to_string()
+                    }
+                }],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 30, "total_tokens": 80}
+            })))
+            .mount(&tier1_server)
+            .await;
+
+        // Tier 2 (Anthropic Script Engineer) mock server
+        let tier2_server = MockServer::start().await;
+        let synth_spec = serde_json::json!({
+            "name": "countryle-safe",
+            "description": "Tracks Countryle safely",
+            "trigger_kind": "on_message",
+            "cron_expr": null,
+            "match_regex": null,
+            "capabilities": ["notify_owner"],
+            "code": "async function onMessage(ctx) { if (/Countryle/i.test(ctx.message.text)) { await notify.send('ok'); } }"
+        })
+        .to_string();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{ "type": "text", "text": synth_spec }],
+                "usage": { "input_tokens": 60, "output_tokens": 40 }
+            })))
+            .mount(&tier2_server)
+            .await;
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.upsert_chat(-100991, None, "supergroup", "Private Club", None, true)
+            .await
+            .unwrap();
+        let tg = Arc::new(crate::tg::MockTgGateway::new());
+        {
+            let mut st = tg.state.lock().await;
+            st.messages.push(TgMessage {
+                id: 901,
+                chat_id: -100991,
+                thread_id: 16,
+                sender_id: Some(77),
+                sender_name: "Mario Rossi".into(),
+                sender_username: Some("mariorossi".into()),
+                sender_is_bot: false,
+                text: "#Countryle 1770\nGuessed in 3 tries.\nContact mario.rossi@secret.it +39 333 123 4567".into(),
+                date_unix: Utc::now().timestamp() - 10,
+                outgoing: false,
+                is_forwarded: false,
+                reply_to_msg_id: None,
+                reactions: vec![],
+            });
+        }
+
+        let proposal = db
+            .create_proposal(&NewProposal {
+                chat_id: -100991,
+                thread_id: Some(16),
+                reply_to_msg_id: None,
+                reply_context_json: None,
+                prompt_history_json: serde_json::to_string(&vec![PromptTurnRecord {
+                    role: "user".into(),
+                    text: "Track #Countryle scores".into(),
+                }])
+                .unwrap(),
+                proposal_markdown: "Track Countryle".into(),
+                proposed_spec_json: Some(r#"{"title":"Countryle","summary":"Track","trigger_kind":"on_message","capabilities":["notify_owner"]}"#.into()),
+            })
+            .await
+            .unwrap();
+
+        let llm = LlmClient::new(
+            "hetzner",
+            "zai-org/GLM-5.3-Flash".into(),
+            "hetzner-key".into(),
+            Some(tier1_server.uri()),
+            false,
+        )
+        .unwrap()
+        .with_anthropic_override(crate::llm::AnthropicOverrideConfig::new(
+            "ant-key".into(),
+            "claude-opus-4-6".into(),
+            None,
+            None,
+            Some(tier2_server.uri()),
+        ));
+
+        let tg_dyn: Arc<dyn TgGateway> = tg.clone();
+        let (pending, sanitized, reds) =
+            discover_and_sanitize_samples_tier1(&db, &tg_dyn, &llm, proposal.id, None, None)
+                .await
+                .unwrap();
+
+        assert_eq!(pending.context_consent_status, "awaiting_confirmation");
+        assert_eq!(sanitized.len(), 1);
+        assert_eq!(sanitized[0].sender_name, "User1");
+        assert!(sanitized[0].sender_username.is_none());
+        assert!(!sanitized[0].text.contains("mario.rossi@secret.it"));
+        assert!(!sanitized[0].text.contains("333 123 4567"));
+        assert!(sanitized[0].text.contains("[REDACTED_EMAIL]"));
+        assert!(!reds.is_empty());
+
+        // Tier 2 Anthropic MUST have received 0 requests prior to owner approval
+        assert!(tier2_server.received_requests().await.unwrap().is_empty());
+
+        // Owner approves sanitized samples -> Tier 2 builds using ONLY sanitized samples
+        let _ = approve_proposal_context(&db, proposal.id, None).await.unwrap();
+        let built = implement_proposal(&db, &llm, None, proposal.id, 3, &test_limits(), 2)
+            .await
+            .unwrap();
+        assert!(built.harness.passed);
+
+        let tier2_reqs = tier2_server.received_requests().await.unwrap();
+        assert!(!tier2_reqs.is_empty(), "Tier 2 Anthropic should have synthesized the script");
+        for r in tier2_reqs {
+            let body = String::from_utf8_lossy(&r.body);
+            assert!(!body.contains("Mario Rossi"), "PII name leaked to Tier 2!");
+            assert!(!body.contains("mario.rossi@secret.it"), "PII email leaked to Tier 2!");
+            assert!(!body.contains("333 123 4567"), "PII phone leaked to Tier 2!");
+            assert!(body.contains("[REDACTED_EMAIL]"), "Sanitized sample should reach Tier 2 after approval");
+        }
     }
 }

@@ -147,10 +147,40 @@ async fn main() -> Result<()> {
         tracing::warn!(error = %err, "Initial dialog refresh failed");
     }
 
+    // Initialize Control Bot (Threaded DM Interface, 6 dedicated owner topics)
+    runner.control_bot.initialize(me.id).await;
+    if runner.control_bot.is_configured() {
+        let cb_runner = runner.clone();
+        tokio::spawn(async move {
+            let mut offset: i64 = 0;
+            loop {
+                match cb_runner.control_bot.poll_updates(offset).await {
+                    Ok(updates) => {
+                        for upd in updates {
+                            offset = upd.update_id + 1;
+                            commands::handle_control_bot_update(&cb_runner, upd).await;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "Control Bot getUpdates error; retrying in 5s");
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                }
+            }
+        });
+    }
+
+    // Initialize Worker Bot Pool (`bot:<alias>`)
+    runner.worker_pool.set_sink(runner.clone()).await;
+    runner
+        .worker_pool
+        .seed_and_start_all(&config.worker_bots_env)
+        .await;
+
     // Start cron scheduler & maintenance tasks
     scheduler::spawn_background_tasks(runner.clone());
 
-    // Notify Saved Messages that tgfucina is online
+    // Notify Control Bot (or Saved Messages fallback) that tgfucina is online
     commands::notify_online(&runner).await;
 
     // Stream MTProto updates until shutdown signal or .restart command
