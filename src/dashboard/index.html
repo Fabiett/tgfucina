@@ -1121,26 +1121,33 @@ function renderProposalContextBox(p) {
   `;
 
   if (st === 'awaiting_confirmation' && samples.length) {
+    let planReason = '';
+    try { planReason = JSON.parse(p.proposed_spec_json || '{}')?.retrieval_plan?.reason || ''; } catch (_) {}
     return `
       <div class="section-box" style="border-color:rgba(245,158,11,0.45)">
         <div class="row between" style="margin-bottom:6px">
           <b>🔒 Confirm Group Context (${samples.length} msg${samples.length > 1 ? 's' : ''})</b>
           <span class="pill warn">NOT sent to LLM yet</span>
         </div>
-        <p class="muted" style="margin:0 0 8px">Review these locally-fetched relevant messages. Uncheck any you don't want to share, then approve before building or steering:</p>
+        ${planReason ? `<p class="muted" style="margin:0 0 6px"><b>Why:</b> ${esc(planReason)}</p>` : ''}
+        <p class="muted" style="margin:0 0 8px">Review these locally-fetched relevant messages (sender names kept as-is). Uncheck any you don't want to share, then confirm to feed them to the LLM &amp; Self-Test Harness:</p>
         ${samples.map(s => `
           <label class="check-row" style="cursor:pointer;font-weight:400;margin:0;color:var(--text)">
             <span style="display:flex;gap:8px;align-items:flex-start;min-width:0">
               <input type="checkbox" class="ctx-chk-${p.id}" value="${s.msg_id}" checked style="width:auto;margin-top:3px" />
               <span style="min-width:0;overflow-wrap:anywhere">
-                <b>${esc(s.sender_name)}</b> <span class="muted">[${esc(s.chat_title)} #${s.msg_id}]</span><br/>
+                <b>${esc(s.sender_name)}</b> <span class="muted">[${esc(s.chat_title)} #${s.msg_id}]</span>
+                ${(s.matched_queries || []).map(q => `<span class="pill purple" style="padding:1px 6px;font-size:10.5px">${esc(q)}</span>`).join(' ')}
+                ${(s.reactions || []).map(r => `<span class="pill" style="padding:1px 6px;font-size:10.5px">${esc(r.emoji)}×${r.count}</span>`).join(' ')}
+                <br/>
                 <span class="muted">${esc(s.text)}</span>
               </span>
             </span>
           </label>
         `).join('')}
         <div class="row mobile-stack" style="margin-top:8px">
-          <button class="ok sm" onclick="approveProposalSamples(${p.id})">✅ Approve Selected for LLM</button>
+          <button class="primary sm" id="approveRefineBtn-${p.id}" onclick="approveProposalSamples(${p.id}, true)">✨ Approve &amp; Refine Proposal</button>
+          <button class="ok sm" onclick="approveProposalSamples(${p.id}, false)">✅ Approve Only</button>
           <button class="danger sm" onclick="denyProposalSamples(${p.id})">🚫 Don't Share</button>
         </div>
         ${fetchBar}
@@ -1216,17 +1223,29 @@ async function fetchProposalSamples(id) {
   } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
-async function approveProposalSamples(id) {
+async function approveProposalSamples(id, refine = false) {
   const checked = Array.from(document.querySelectorAll(`.ctx-chk-${id}:checked`)).map(x => Number(x.value));
   if (!checked.length) return showToast('Select at least one message (or click Don\'t Share).', 'warn');
+  const btn = refine ? document.getElementById('approveRefineBtn-' + id) : null;
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Refining…'; }
+  if (refine) startLiveTracePoll(`Refining #P${id} with approved context…`);
   try {
     const res = await api(`/api/proposals/${id}/context/approve`, {
       method: 'POST',
-      body: JSON.stringify({ msg_ids: checked }),
+      body: JSON.stringify({ msg_ids: checked, refine }),
     });
-    showToast(`Approved ${res.approved_count} group message(s) for LLM on Proposal #P${id}.`, 'ok');
+    showToast(
+      res.refined
+        ? `Approved ${res.approved_count} group message(s) & refined Proposal #P${id}!`
+        : `Approved ${res.approved_count} group message(s) for LLM & self-test harness on #P${id}.`,
+      'ok'
+    );
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
+  finally {
+    if (refine) stopLiveTracePoll();
+    if (btn) { btn.disabled = false; btn.textContent = '✨ Approve & Refine Proposal'; }
+  }
 }
 
 async function denyProposalSamples(id) {

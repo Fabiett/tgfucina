@@ -106,17 +106,30 @@ pub fn entrypoints_for_trigger(trigger_kind: &str) -> Vec<EntryPoint> {
     }
 }
 
-/// Runs the full automated self-test harness against a candidate script:
-/// 1. Static validation (capabilities + QuickJS syntax + entrypoints)
-/// 2. Synthetic empty-chat edge case (in isolated `:memory:` sandbox DB)
-/// 3. Synthetic realistic fixture messages + Telegram HTML validation
-/// 4. Optional live read-only dry-run against the real target chat/topic (when authorized)
+/// Runs the full automated self-test harness against a candidate script without extra real samples.
 pub async fn run_self_test_harness(
     script: &ScriptRow,
     live_tg: Option<Arc<dyn TgGateway>>,
     db: &Db,
     llm: &LlmClient,
     base_limits: &SandboxLimits,
+) -> HarnessReport {
+    run_self_test_harness_with_fixtures(script, live_tg, db, llm, base_limits, &[]).await
+}
+
+/// Runs the full automated self-test harness against a candidate script:
+/// 1. Static validation (capabilities + QuickJS syntax + entrypoints)
+/// 2. Synthetic empty-chat edge case (in isolated `:memory:` sandbox DB)
+/// 3. Synthetic realistic fixture messages + Telegram HTML validation
+/// 4. Optional real user-approved group messages replay (when confirmed via `.allowctx`/`.ok ctx`)
+/// 5. Optional live read-only dry-run against the real target chat/topic (when authorized)
+pub async fn run_self_test_harness_with_fixtures(
+    script: &ScriptRow,
+    live_tg: Option<Arc<dyn TgGateway>>,
+    db: &Db,
+    llm: &LlmClient,
+    base_limits: &SandboxLimits,
+    approved_samples: &[TgMessage],
 ) -> HarnessReport {
     let mut checks = Vec::new();
 
@@ -321,6 +334,84 @@ pub async fn run_self_test_harness(
                 &format!("synthetic_fixtures:{}", entry.js_name()),
                 res,
             ));
+        }
+    }
+
+    // 3b. Replay user-approved real group sample messages (when explicitly confirmed by user)
+    if !approved_samples.is_empty() {
+        let mock_real = Arc::new(MockTgGateway::new());
+        {
+            let mut st = mock_real.state.lock().await;
+            st.messages = approved_samples.to_vec();
+        }
+        for entry in &entrypoints {
+            if *entry == EntryPoint::OnMessage {
+                let t_real = Instant::now();
+                let mut first_err: Option<String> = None;
+                let mut combined_logs = String::new();
+                let mut all_actions = Vec::new();
+                let mut replayed = 0usize;
+                for sample in approved_samples.iter().take(5) {
+                    replayed += 1;
+                    let res = execute_script(
+                        &synthetic_script,
+                        EntryPoint::OnMessage,
+                        Some(sample.clone()),
+                        true,
+                        test_limits.clone(),
+                        db.clone(),
+                        mock_real.clone(),
+                        llm.clone(),
+                    )
+                    .await;
+                    let eval = eval_exec_check("real_sample", res);
+                    if !eval.logs.is_empty() {
+                        combined_logs.push_str(&format!("[msg #{}]\n{}\n", sample.id, eval.logs));
+                    }
+                    all_actions.extend(eval.simulated_actions);
+                    if !eval.ok {
+                        first_err = Some(format!(
+                            "Failed on real sample msg #{} ('{}'): {}",
+                            sample.id,
+                            truncate_chars(&sample.text, 80),
+                            eval.error.unwrap_or(eval.summary)
+                        ));
+                        break;
+                    }
+                }
+                checks.push(HarnessCheckResult {
+                    name: "real_samples:onMessage".into(),
+                    ok: first_err.is_none(),
+                    duration_ms: t_real.elapsed().as_millis() as i64,
+                    summary: if first_err.is_none() {
+                        format!(
+                            "OK ({replayed} approved real msg(s), {} simulated action(s))",
+                            all_actions.len()
+                        )
+                    } else {
+                        format!("Failed during real sample replay ({replayed} tested)")
+                    },
+                    error: first_err,
+                    logs: truncate_chars(&combined_logs, 1200),
+                    simulated_actions: all_actions,
+                });
+            } else {
+                let res = execute_script(
+                    &synthetic_script,
+                    *entry,
+                    None,
+                    true,
+                    test_limits.clone(),
+                    db.clone(),
+                    mock_real.clone(),
+                    llm.clone(),
+                )
+                .await;
+                checks.push(eval_exec_check(
+                    &format!("real_samples:{}", entry.js_name()),
+                    res,
+                ));
+            }
         }
     }
 

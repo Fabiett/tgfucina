@@ -2,11 +2,11 @@ use super::DashboardState;
 use crate::db::ScriptUpdate;
 use crate::format::is_branded_bot_message;
 use crate::generator::{
-    accept_and_apply_fix_proposal, approve_proposal_context, ask_about_scripts,
-    create_script_proposal, deny_proposal_context, discover_relevant_group_samples_for_proposal,
-    generate_new_script, implement_proposal, import_script_to_scope, normalize_and_validate_cron,
-    revise_existing_script, self_check_script_on_message, steer_fix_proposal,
-    steer_script_proposal, ImportMode,
+    accept_and_apply_fix_proposal, approve_and_refine_proposal_context, approve_proposal_context,
+    ask_about_scripts, create_script_proposal, deny_proposal_context,
+    discover_relevant_group_samples_for_proposal, generate_new_script, implement_proposal,
+    import_script_to_scope, normalize_and_validate_cron, revise_existing_script,
+    self_check_script_on_message, steer_fix_proposal, steer_script_proposal, ImportMode,
 };
 use crate::sandbox::capabilities::{capability_warnings, parse_capabilities};
 use crate::sandbox::db::SandboxDb;
@@ -542,6 +542,10 @@ pub async fn fetch_proposal_context(
 pub struct ApproveContextBody {
     #[serde(default)]
     pub msg_ids: Option<Vec<i32>>,
+    #[serde(default)]
+    pub refine: bool,
+    #[serde(default)]
+    pub llm_override: Option<String>,
 }
 
 pub async fn approve_proposal_context_api(
@@ -549,12 +553,51 @@ pub async fn approve_proposal_context_api(
     Path(id): Path<i64>,
     Json(body): Json<ApproveContextBody>,
 ) -> impl IntoResponse {
+    if body.refine {
+        let active_llm = match state
+            .runner
+            .llm
+            .resolve_for_prompt("", body.llm_override.as_deref())
+            .await
+        {
+            Ok(c) => c,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                );
+            }
+        };
+        return match approve_and_refine_proposal_context(
+            &state.runner.db,
+            &active_llm,
+            id,
+            body.msg_ids.as_deref(),
+        )
+        .await
+        {
+            Ok((res, approved_count)) => (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "proposal": res.proposal,
+                    "approved_count": approved_count,
+                    "refined": true,
+                })),
+            ),
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            ),
+        };
+    }
+
     match approve_proposal_context(&state.runner.db, id, body.msg_ids.as_deref()).await {
         Ok((proposal, samples)) => (
             StatusCode::OK,
             Json(serde_json::json!({
                 "proposal": proposal,
                 "approved_count": samples.len(),
+                "refined": false,
             })),
         ),
         Err(err) => (

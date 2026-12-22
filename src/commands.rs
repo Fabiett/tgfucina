@@ -1,11 +1,12 @@
 use crate::db::{BuildTraceRow, FixProposalRow, ProposalRow, ScriptRow};
 use crate::format::{escape_html, is_branded_bot_message, truncate_chars};
 use crate::generator::{
-    accept_and_apply_fix_proposal, approve_proposal_context, ask_about_scripts,
-    create_script_proposal, deny_proposal_context, discover_relevant_group_samples_for_proposal,
-    implement_proposal, import_script_to_scope, parse_proposal_context_samples,
-    revise_existing_script, self_check_script_on_message, steer_fix_proposal,
-    steer_script_proposal, AskResult, ImportMode, SelfCheckResult,
+    accept_and_apply_fix_proposal, approve_and_refine_proposal_context, approve_proposal_context,
+    ask_about_scripts, create_script_proposal, deny_proposal_context,
+    discover_relevant_group_samples_for_proposal, implement_proposal, import_script_to_scope,
+    parse_proposal_context_samples, parse_proposal_retrieval_plan, revise_existing_script,
+    self_check_script_on_message, steer_fix_proposal, steer_script_proposal, AskResult,
+    ImportMode, SelfCheckResult,
 };
 use crate::harness::HarnessReport;
 use crate::runner::Runner;
@@ -347,8 +348,20 @@ pub async fn handle_command(
             }
         }
         ".allowctx" => {
-            let reply = handle_allow_context(runner, msg, args).await?;
-            send_context_reply(runner, msg, self_user_id, &reply).await?;
+            let progress = ProgressMessage::start(
+                runner,
+                msg,
+                self_user_id,
+                "⏳ <b>Approved! Refining proposal with real group messages...</b> <i>(calling LLM)</i>",
+            )
+            .await;
+            match handle_allow_context(runner, msg, args).await {
+                Ok((proposal, reply)) => {
+                    let sent_id = progress.finish(runner, &reply).await?;
+                    let _ = runner.db.set_proposal_bot_msg(proposal.id, sent_id as i64).await;
+                }
+                Err(err) => progress.finish_error(runner, &err).await,
+            }
         }
         ".denyctx" => {
             let reply = handle_deny_context(runner, msg, args).await?;
@@ -809,15 +822,21 @@ async fn handle_confirm_proposal(
     ))
 }
 
-async fn handle_allow_context(runner: &Arc<Runner>, msg: &TgMessage, args: &str) -> Result<String> {
+async fn handle_allow_context(
+    runner: &Arc<Runner>,
+    msg: &TgMessage,
+    args: &str,
+) -> Result<(ProposalRow, String)> {
     let explicit_id = parse_optional_id(args)?;
     let proposal_id = resolve_proposal_id(runner, msg, explicit_id).await?;
-    let (_p, samples) = approve_proposal_context(&runner.db, proposal_id, None).await?;
-    Ok(format!(
-        "✅ <b>Confirmed!</b> <b>{}</b> relevant group message(s) approved for Proposal <b>#P{proposal_id}</b>.\n\
-        They will now be included when you run <code>.steer</code> or <code>.ok {proposal_id}</code>.",
-        samples.len()
-    ))
+    let (refined, count) =
+        approve_and_refine_proposal_context(&runner.db, &runner.llm, proposal_id, None).await?;
+    let card = format!(
+        "✅ <b>Confirmed {count} group message(s) &amp; refined Proposal #P{}</b>\n{}",
+        refined.proposal.id,
+        format_proposal_card(&refined.proposal, &refined.warnings, false, &refined.traces),
+    );
+    Ok((refined.proposal, card))
 }
 
 async fn handle_deny_context(runner: &Arc<Runner>, msg: &TgMessage, args: &str) -> Result<String> {
@@ -1864,13 +1883,29 @@ pub fn format_proposal_card(
     }
 
     let samples = parse_proposal_context_samples(proposal);
+    let plan = parse_proposal_retrieval_plan(proposal);
     if proposal.context_consent_status == "awaiting_confirmation" && !samples.is_empty() {
+        let plan_note = plan
+            .as_ref()
+            .filter(|p| !p.queries.is_empty())
+            .map(|p| {
+                format!(
+                    " · queries: <code>{}</code>",
+                    escape_html(&p.queries.join(", "))
+                )
+            })
+            .unwrap_or_default();
         let preview: Vec<String> = samples
             .iter()
-            .take(6)
+            .take(8)
             .map(|s| {
+                let q_tag = if s.matched_queries.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", escape_html(&s.matched_queries.join(",")))
+                };
                 format!(
-                    "• [{} #{}] <b>{}</b>: {}",
+                    "• [{} #{}]{q_tag} <b>{}</b>: {}",
                     escape_html(&truncate_chars(&s.chat_title, 24)),
                     s.msg_id,
                     escape_html(&truncate_chars(&s.sender_name, 20)),
@@ -1879,15 +1914,15 @@ pub fn format_proposal_card(
             })
             .collect();
         out.push_str(&format!(
-            "\n\n🔒 <b>Found {} relevant group message(s)</b> (<i>NOT sent to LLM yet</i>)\n\
+            "\n\n🔒 <b>Found {} relevant group message(s)</b>{plan_note} (<i>NOT sent to LLM yet</i>)\n\
             <blockquote expandable><b>Preview before sharing with LLM:</b>\n{}</blockquote>\n\
-            Reply: <code>.ok</code> (without group msgs) · <code>.ok ctx</code> (confirm &amp; build WITH them) · <code>.allowctx</code> · <code>.denyctx</code> · <code>.steer &lt;changes&gt;</code> · <code>.no</code>",
+            Reply: <code>.allowctx</code> (confirm &amp; refine proposal) · <code>.ok ctx</code> (confirm &amp; build now) · <code>.ok</code> (build without them) · <code>.denyctx</code> · <code>.steer &lt;changes&gt;</code> · <code>.no</code>",
             samples.len(),
             preview.join("\n"),
         ));
     } else if proposal.context_consent_status == "approved" && !samples.is_empty() {
         out.push_str(&format!(
-            "\n\n✅ <b>{} group sample message(s) approved for LLM</b>\n\
+            "\n\n✅ <b>{} group sample message(s) approved for LLM &amp; self-test harness</b>\n\
             Reply: <code>.ok</code> to build &amp; test · <code>.steer &lt;changes&gt;</code> · <code>.denyctx</code> · <code>.no</code> (or <code>.ok {}</code>)",
             samples.len(),
             proposal.id

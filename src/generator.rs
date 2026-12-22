@@ -3,14 +3,14 @@ use crate::db::{
     NewScript, ProposalRow, ScriptRow, ScriptScopeRow, ScriptUpdate,
 };
 use crate::format::{escape_html, truncate_chars};
-use crate::harness::{run_self_test_harness, HarnessReport};
+use crate::harness::{run_self_test_harness, run_self_test_harness_with_fixtures, HarnessReport};
 use crate::llm::{ChatTurn, LlmClient, LlmRequest, Role};
 use crate::sandbox::capabilities::parse_capabilities;
 use crate::sandbox::db::SandboxDb;
 use crate::sandbox::{
     execute_script_in_scope, validate_script, EntryPoint, ExecutionResult, SandboxLimits,
 };
-use crate::tg::{HistoryQuery, ScriptScope, TgGateway, TgMessage};
+use crate::tg::{HistoryQuery, ScriptScope, TgGateway, TgMessage, TgReactionCount};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use cron::Schedule;
@@ -34,7 +34,13 @@ Reply with ONLY a valid JSON object matching this exact schema (no markdown fenc
   "storage": "None, KV store, or isolated per-script SQLite DB (describe tables briefly)",
   "actions": "What stamped bot messages (prefixed with ⚒️ tgfucina) or emoji reactions it sends",
   "ai_cost": "None (pure deterministic JS) — or explain explicit runtime llm.complete() usage if genuinely required",
-  "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"]
+  "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"],
+  "retrieval_plan": {
+    "reason": "1 concise sentence explaining what real group message examples would help implement/test this accurately (or empty string if none needed)",
+    "queries": ["up to 4 short Telegram search keywords/hashtags/commands like '#Countryle', 'Guessed in', '!scores'"],
+    "recent_limit": 60,
+    "max_samples": 10
+  }
 }
 
 STRICT SAFETY, NON-RETROACTIVE & NON-IMPERSONATION RULES:
@@ -282,6 +288,18 @@ pub struct ImportResult {
     pub warnings: Vec<String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RetrievalPlanSpec {
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub queries: Vec<String>,
+    #[serde(default)]
+    pub recent_limit: Option<usize>,
+    #[serde(default)]
+    pub max_samples: Option<usize>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NaturalProposalSpec {
     #[serde(default)]
@@ -301,6 +319,8 @@ pub struct NaturalProposalSpec {
     pub ai_cost: String,
     #[serde(default)]
     pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub retrieval_plan: Option<RetrievalPlanSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -345,10 +365,42 @@ pub struct ContextSampleMessage {
     pub chat_title: String,
     pub thread_id: i64,
     pub msg_id: i32,
+    #[serde(default)]
+    pub sender_id: Option<i64>,
     pub sender_name: String,
+    #[serde(default)]
+    pub sender_username: Option<String>,
+    #[serde(default)]
+    pub outgoing: bool,
+    #[serde(default)]
+    pub reply_to_msg_id: Option<i32>,
+    #[serde(default)]
+    pub reactions: Vec<TgReactionCount>,
     pub text: String,
     pub date_unix: i64,
     pub score: i32,
+    #[serde(default)]
+    pub matched_queries: Vec<String>,
+}
+
+impl ContextSampleMessage {
+    pub fn to_tg_message(&self) -> TgMessage {
+        TgMessage {
+            id: self.msg_id,
+            chat_id: self.chat_id,
+            thread_id: self.thread_id,
+            sender_id: self.sender_id,
+            sender_name: self.sender_name.clone(),
+            sender_username: self.sender_username.clone(),
+            sender_is_bot: false,
+            text: self.text.clone(),
+            date_unix: self.date_unix,
+            outgoing: self.outgoing,
+            is_forwarded: false,
+            reply_to_msg_id: self.reply_to_msg_id,
+            reactions: self.reactions.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -760,6 +812,7 @@ pub async fn implement_proposal(
         "{scope_desc}{reply_block}{approved_samples_block}\n\nConfirmed Natural-Language Proposal:\n{confirmed_spec_json}\n\nUser Requirements & Steering:\n{combined_prompt}\n\nNow implement this exact confirmed proposal in JavaScript."
     );
 
+    let approved_fixtures = approved_proposal_fixtures(&proposal);
     let active_llm = llm.resolve_for_prompt(&combined_prompt, None).await?;
     let res = synthesize_and_verify_with_harness(
         db,
@@ -773,6 +826,7 @@ pub async fn implement_proposal(
         proposal.thread_id,
         default_max_writes,
         user_msg,
+        &approved_fixtures,
         limits,
         max_attempts,
     )
@@ -862,6 +916,7 @@ pub async fn generate_new_script(
         thread_id,
         default_max_writes,
         user_msg,
+        &[],
         limits,
         max_attempts,
     )
@@ -973,6 +1028,7 @@ pub async fn revise_existing_script(
         existing.thread_id,
         existing.max_writes_per_run.max(1) as usize,
         user_msg,
+        &[],
         limits,
         max_attempts,
     )
@@ -1037,6 +1093,7 @@ async fn synthesize_and_verify_with_harness(
     thread_id: Option<i64>,
     max_writes: usize,
     user_prompt: String,
+    approved_samples: &[TgMessage],
     limits: &SandboxLimits,
     max_attempts: usize,
 ) -> Result<(GeneratedSpec, HarnessReport, Vec<i64>)> {
@@ -1167,8 +1224,15 @@ async fn synthesize_and_verify_with_harness(
         };
 
         let harness_started = Instant::now();
-        let mut report =
-            run_self_test_harness(&candidate, live_tg.clone(), db, llm, limits).await;
+        let mut report = run_self_test_harness_with_fixtures(
+            &candidate,
+            live_tg.clone(),
+            db,
+            llm,
+            limits,
+            approved_samples,
+        )
+        .await;
         report.attempts = attempt;
         report.repaired = attempt > 1;
         let harness_ms = harness_started.elapsed().as_millis() as i64;
@@ -2927,6 +2991,27 @@ pub fn parse_proposal_context_samples(proposal: &ProposalRow) -> Vec<ContextSamp
         .unwrap_or_default()
 }
 
+/// Parses the optional LLM-planned `retrieval_plan` stored on a proposal row.
+pub fn parse_proposal_retrieval_plan(proposal: &ProposalRow) -> Option<RetrievalPlanSpec> {
+    proposal
+        .proposed_spec_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str::<NaturalProposalSpec>(j).ok())
+        .and_then(|spec| spec.retrieval_plan)
+}
+
+/// Returns approved sample messages converted to `TgMessage` fixtures for the Self-Testing Harness.
+/// STRICT CONSENT GATE: returns empty unless `context_consent_status == "approved"`.
+pub fn approved_proposal_fixtures(proposal: &ProposalRow) -> Vec<TgMessage> {
+    if proposal.context_consent_status != "approved" {
+        return Vec::new();
+    }
+    parse_proposal_context_samples(proposal)
+        .into_iter()
+        .map(|s| s.to_tg_message())
+        .collect()
+}
+
 /// STRICT CONSENT GATE: returns formatted group sample messages ONLY when the user has
 /// explicitly approved sharing them with the LLM (`context_consent_status == "approved"`).
 pub fn format_approved_group_samples(proposal: &ProposalRow) -> String {
@@ -2938,28 +3023,49 @@ pub fn format_approved_group_samples(proposal: &ProposalRow) -> String {
         return String::new();
     }
     let mut lines = vec![format!(
-        "\n\nUser-approved sample messages from relevant group(s) ({} messages):",
+        "\n\nUser-approved sample messages from relevant group(s) ({} messages, sender names preserved as-is):",
         samples.len()
     )];
     for s in samples.iter().take(12) {
+        let rx_str = if s.reactions.is_empty() {
+            String::new()
+        } else {
+            let joined = s
+                .reactions
+                .iter()
+                .map(|r| format!("{}x{}", r.emoji, r.count))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(", reactions=[{joined}]")
+        };
+        let meta_flags = format!(
+            "{}{}",
+            if s.outgoing { ", outgoing=true" } else { "" },
+            s.reply_to_msg_id
+                .map(|rid| format!(", reply_to={rid}"))
+                .unwrap_or_default()
+        );
         lines.push(format!(
-            "- [{} | chat_id={}, thread_id={}, msg_id={}] {}: {}",
+            "- [{} | chat_id={}, thread_id={}, msg_id={}{}{rx_str}] {} ({:?}): {}",
             s.chat_title,
             s.chat_id,
             s.thread_id,
             s.msg_id,
+            meta_flags,
             s.sender_name,
-            truncate_chars(&s.text, 360)
+            s.sender_username,
+            truncate_chars(&s.text, 420)
         ));
     }
     lines.join("\n")
 }
 
 /// Fetches relevant sample messages from the proposal's target group/topic (and any other
-/// known groups mentioned in the prompt or explicitly requested) **strictly locally in Rust**
-/// using deterministic keyword scoring — NEVER sending them to any LLM. Stores them on the
-/// proposal with `context_consent_status = "awaiting_confirmation"` so the user can review
-/// and explicitly confirm before any LLM sees them.
+/// known groups explicitly mentioned in the prompt or requested via `.fetchctx`) **strictly
+/// locally in Rust** using BOTH live `tg.search_messages` (for the LLM-planned `retrieval_plan`
+/// queries and any explicit user query) AND `tg.get_messages` (recent history), with
+/// diversity-aware ranking — NEVER sending any group message to an LLM until the user
+/// explicitly confirms via `.allowctx`, `.ok ctx`, or the Web Studio consent panel.
 pub async fn discover_relevant_group_samples_for_proposal(
     db: &Db,
     tg: &Arc<dyn TgGateway>,
@@ -2984,6 +3090,43 @@ pub async fn discover_relevant_group_samples_for_proposal(
         combined.push(' ');
         combined.push_str(q);
     }
+
+    let plan = parse_proposal_retrieval_plan(&proposal);
+    let recent_limit = plan
+        .as_ref()
+        .and_then(|p| p.recent_limit)
+        .unwrap_or(60)
+        .clamp(20, 80);
+    let max_samples = plan
+        .as_ref()
+        .and_then(|p| p.max_samples)
+        .unwrap_or(10)
+        .clamp(4, 12);
+
+    // Build up to 4 deduplicated search queries from explicit query + LLM retrieval_plan + hashtags/commands
+    let (special_tokens, keywords) = extract_relevance_terms(&combined);
+    let mut search_queries: Vec<String> = Vec::new();
+    if let Some(q) = extra_query.map(str::trim).filter(|s| s.len() >= 2) {
+        search_queries.push(q.to_string());
+    }
+    if let Some(ref p) = plan {
+        for q in &p.queries {
+            let trimmed = q.trim();
+            if trimmed.len() >= 2
+                && !search_queries
+                    .iter()
+                    .any(|e| e.eq_ignore_ascii_case(trimmed))
+            {
+                search_queries.push(trimmed.to_string());
+            }
+        }
+    }
+    for sp in &special_tokens {
+        if !search_queries.iter().any(|e| e.eq_ignore_ascii_case(sp)) {
+            search_queries.push(sp.clone());
+        }
+    }
+    search_queries.truncate(4);
 
     let known_chats = db.list_chats().await.unwrap_or_default();
     let title_for = |cid: i64| -> String {
@@ -3023,16 +3166,36 @@ pub async fn discover_relevant_group_samples_for_proposal(
         }
     }
 
-    let (special_tokens, keywords) = extract_relevance_terms(&combined);
-    let mut candidates: Vec<ContextSampleMessage> = Vec::new();
-    let mut seen_keys = std::collections::HashSet::new();
+    let mut by_key: std::collections::HashMap<(i64, i32), ContextSampleMessage> =
+        std::collections::HashMap::new();
 
     for scope in target_scopes.into_iter().take(3) {
-        let msgs = tg
+        let chat_title = title_for(scope.chat_id);
+
+        // 1. Live MTProto search_messages for each planned / explicit query (reaches older history!)
+        for query in &search_queries {
+            let found = tg
+                .search_messages(&scope, query, 20)
+                .await
+                .unwrap_or_default();
+            for m in found {
+                ingest_sample_candidate(
+                    &mut by_key,
+                    m,
+                    &chat_title,
+                    &special_tokens,
+                    &keywords,
+                    Some(query),
+                );
+            }
+        }
+
+        // 2. Recent messages from the scope for general / structural context
+        let recent = tg
             .get_messages(
                 &scope,
                 HistoryQuery {
-                    limit: 60,
+                    limit: recent_limit,
                     offset_id: None,
                     min_id: None,
                     since_unix: None,
@@ -3040,41 +3203,50 @@ pub async fn discover_relevant_group_samples_for_proposal(
             )
             .await
             .unwrap_or_default();
-        let chat_title = title_for(scope.chat_id);
-        for m in msgs {
-            let trimmed = m.text.trim();
-            if trimmed.is_empty()
-                || m.is_forwarded
-                || crate::format::is_branded_bot_message(trimmed)
-                || crate::commands::is_known_command(trimmed)
-            {
-                continue;
-            }
-            if !seen_keys.insert((m.chat_id, m.id)) {
-                continue;
-            }
-            let score = score_message_relevance(trimmed, &special_tokens, &keywords);
-            candidates.push(ContextSampleMessage {
-                chat_id: m.chat_id,
-                chat_title: chat_title.clone(),
-                thread_id: m.thread_id,
-                msg_id: m.id,
-                sender_name: m.sender_name,
-                text: truncate_chars(trimmed, 360),
-                date_unix: m.date_unix,
-                score,
-            });
+        for m in recent {
+            ingest_sample_candidate(
+                &mut by_key,
+                m,
+                &chat_title,
+                &special_tokens,
+                &keywords,
+                None,
+            );
         }
     }
 
+    let mut candidates: Vec<ContextSampleMessage> = by_key.into_values().collect();
     candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.date_unix.cmp(&a.date_unix)));
 
     let has_matches = candidates.iter().any(|c| c.score > 0);
-    let selected: Vec<ContextSampleMessage> = if has_matches {
-        candidates.into_iter().filter(|c| c.score > 0).take(8).collect()
+    let pool: Vec<ContextSampleMessage> = if has_matches {
+        candidates.into_iter().filter(|c| c.score > 0).collect()
     } else {
-        candidates.into_iter().take(5).collect()
+        candidates
     };
+
+    // Diversity-aware selection: keep at most 2 near-identical normalized templates
+    // so edge cases (different games, replies, reactions, outgoing vs incoming) aren't crowded out.
+    let mut template_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut selected: Vec<ContextSampleMessage> = Vec::new();
+    let target_cap = if has_matches {
+        max_samples
+    } else {
+        max_samples.min(5)
+    };
+    for cand in pool {
+        let sig = normalized_template_signature(&cand.text);
+        let cnt = template_counts.entry(sig).or_insert(0);
+        if *cnt >= 2 {
+            continue;
+        }
+        *cnt += 1;
+        selected.push(cand);
+        if selected.len() >= target_cap {
+            break;
+        }
+    }
 
     if selected.is_empty() {
         return Ok((proposal, Vec::new()));
@@ -3085,6 +3257,93 @@ pub async fn discover_relevant_group_samples_for_proposal(
         .set_proposal_context(proposal_id, Some(&json), "awaiting_confirmation")
         .await?;
     Ok((updated, selected))
+}
+
+fn ingest_sample_candidate(
+    map: &mut std::collections::HashMap<(i64, i32), ContextSampleMessage>,
+    m: TgMessage,
+    chat_title: &str,
+    special_tokens: &[String],
+    keywords: &[String],
+    matched_query: Option<&str>,
+) {
+    let trimmed = m.text.trim();
+    if trimmed.is_empty()
+        || m.is_forwarded
+        || crate::format::is_branded_bot_message(trimmed)
+        || crate::commands::is_known_command(trimmed)
+    {
+        return;
+    }
+
+    let key = (m.chat_id, m.id);
+    if let Some(existing) = map.get_mut(&key) {
+        if let Some(q) = matched_query {
+            if !existing
+                .matched_queries
+                .iter()
+                .any(|e| e.eq_ignore_ascii_case(q))
+            {
+                existing.matched_queries.push(q.to_string());
+                existing.score += 8;
+            }
+        }
+        return;
+    }
+
+    let mut score = score_message_relevance(trimmed, special_tokens, keywords);
+    let mut matched_queries = Vec::new();
+    if let Some(q) = matched_query {
+        score += 8;
+        matched_queries.push(q.to_string());
+    }
+    if !m.reactions.is_empty() {
+        score += 1;
+    }
+    if trimmed.contains('\n') && trimmed.chars().any(|c| c.is_ascii_digit()) {
+        score += 1;
+    }
+
+    map.insert(
+        key,
+        ContextSampleMessage {
+            chat_id: m.chat_id,
+            chat_title: chat_title.to_string(),
+            thread_id: m.thread_id,
+            msg_id: m.id,
+            sender_id: m.sender_id,
+            sender_name: m.sender_name,
+            sender_username: m.sender_username,
+            outgoing: m.outgoing,
+            reply_to_msg_id: m.reply_to_msg_id,
+            reactions: m.reactions,
+            text: truncate_chars(trimmed, 420),
+            date_unix: m.date_unix,
+            score,
+            matched_queries,
+        },
+    );
+}
+
+fn normalized_template_signature(text: &str) -> String {
+    let first_two: String = text
+        .lines()
+        .take(2)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let mut sig = String::with_capacity(48);
+    for ch in first_two.chars() {
+        if ch.is_ascii_digit() {
+            sig.push('#');
+        } else if ch.is_alphanumeric() || ch == ' ' || ch == '#' || ch == '!' {
+            sig.push(ch);
+        }
+        if sig.len() >= 48 {
+            break;
+        }
+    }
+    sig.trim().to_string()
 }
 
 /// Explicitly confirms user permission to feed the previewed group messages to the LLM.
@@ -3109,6 +3368,28 @@ pub async fn approve_proposal_context(
         .set_proposal_context(proposal_id, Some(&json), "approved")
         .await?;
     Ok((updated, samples))
+}
+
+/// Approves the previewed group messages AND immediately refines the proposal using
+/// those real examples (so regexes, emoji formats, and edge cases are tightened before `.ok`).
+pub async fn approve_and_refine_proposal_context(
+    db: &Db,
+    llm: &LlmClient,
+    proposal_id: i64,
+    selected_msg_ids: Option<&[i32]>,
+) -> Result<(ProposalResult, usize)> {
+    let (_approved_row, samples) =
+        approve_proposal_context(db, proposal_id, selected_msg_ids).await?;
+    let count = samples.len();
+    let refined = steer_script_proposal(
+        db,
+        llm,
+        proposal_id,
+        "I have now approved the real group sample messages attached above. Review their exact formats, emojis, multiline structure, sender/outgoing patterns, and replies, and refine the proposal plan (summary, schedule_or_filter, storage, actions, capabilities) so the implementation handles these exact real messages cleanly while keeping the non-retroactive default.",
+        None,
+    )
+    .await?;
+    Ok((refined, count))
 }
 
 /// Declines sharing group messages with the LLM and clears pending samples.
@@ -4063,5 +4344,161 @@ mod tests {
         let denied = deny_proposal_context(&db, proposal.id).await.unwrap();
         assert_eq!(denied.context_consent_status, "denied");
         assert!(format_approved_group_samples(&denied).is_empty());
+    }
+
+    #[tokio::test]
+    async fn proposal_retrieval_plan_uses_search_and_replays_approved_samples_in_harness() {
+        let server = MockServer::start().await;
+
+        // 1. First synthesis crashes specifically on the real approved sample format (`#Countryle 1767`)
+        let bad_on_real = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::json!({
+                        "name": "countryle-real-test",
+                        "description": "Parses Countryle",
+                        "trigger_kind": "on_message",
+                        "capabilities": ["react"],
+                        "code": "async function onMessage(ctx) { if (ctx.message && ctx.message.text.includes('#Countryle')) { throw new Error('Simulated parse crash on real Countryle format'); } }"
+                    }).to_string()
+                }
+            }],
+            "usage": { "prompt_tokens": 60, "completion_tokens": 35, "total_tokens": 95 }
+        });
+
+        // 2. Self-repaired synthesis handles the real approved sample cleanly
+        let good_on_real = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::json!({
+                        "name": "countryle-real-test",
+                        "description": "Parses Countryle",
+                        "trigger_kind": "on_message",
+                        "capabilities": ["react"],
+                        "code": "async function onMessage(ctx) { if (!ctx.message || !ctx.message.text) return; if (/#countryle\\s+\\d+/i.test(ctx.message.text)) { await tg.react(ctx.message.id, '🏆'); } }"
+                    }).to_string()
+                }
+            }],
+            "usage": { "prompt_tokens": 80, "completion_tokens": 45, "total_tokens": 125 }
+        });
+
+        for payload in [bad_on_real, good_on_real] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.upsert_chat(-100888, None, "supergroup", "Puzzle Club", None, true)
+            .await
+            .unwrap();
+        let tg = Arc::new(crate::tg::MockTgGateway::new());
+        {
+            let mut st = tg.state.lock().await;
+            // Add 4 near-identical messages to test diversity cap (max 2 per normalized template)
+            for i in 0..4 {
+                st.messages.push(TgMessage {
+                    id: 700 + i,
+                    chat_id: -100888,
+                    thread_id: 16,
+                    sender_id: Some(10 + i as i64),
+                    sender_name: format!("Player{i}"),
+                    sender_username: None,
+                    sender_is_bot: false,
+                    text: format!("#Countryle {}\nGuessed in {} tries.\n🟩🟩🟩", 1760 + i, 3 + i),
+                    date_unix: Utc::now().timestamp() - (100 - i as i64),
+                    outgoing: false,
+                    is_forwarded: false,
+                    reply_to_msg_id: None,
+                    reactions: vec![],
+                });
+            }
+            // Add a distinct variant (Wordle)
+            st.messages.push(TgMessage {
+                id: 710,
+                chat_id: -100888,
+                thread_id: 16,
+                sender_id: Some(99),
+                sender_name: "Fabio".into(),
+                sender_username: Some("fabio".into()),
+                sender_is_bot: false,
+                text: "Wordle 1234 4/6\n⬜🟨🟩🟩🟩".into(),
+                date_unix: Utc::now().timestamp() - 5,
+                outgoing: true,
+                is_forwarded: false,
+                reply_to_msg_id: None,
+                reactions: vec![TgReactionCount { emoji: "🔥".into(), count: 2 }],
+            });
+        }
+
+        let spec_json = serde_json::json!({
+            "title": "Puzzle Tracker",
+            "summary": "Tracks Countryle & Wordle",
+            "trigger_kind": "on_message",
+            "capabilities": ["react"],
+            "retrieval_plan": {
+                "reason": "Inspect real Countryle and Wordle score formats",
+                "queries": ["#Countryle", "Wordle"],
+                "recent_limit": 40,
+                "max_samples": 6
+            }
+        })
+        .to_string();
+
+        let proposal = db
+            .create_proposal(&NewProposal {
+                chat_id: -100888,
+                thread_id: Some(16),
+                reply_to_msg_id: None,
+                reply_context_json: None,
+                prompt_history_json: serde_json::to_string(&vec![PromptTurnRecord {
+                    role: "user".into(),
+                    text: "Track Countryle and Wordle scores".into(),
+                }])
+                .unwrap(),
+                proposal_markdown: "Track puzzles".into(),
+                proposed_spec_json: Some(spec_json),
+            })
+            .await
+            .unwrap();
+
+        let tg_dyn: Arc<dyn TgGateway> = tg.clone();
+        let (_pending, samples) =
+            discover_relevant_group_samples_for_proposal(&db, &tg_dyn, proposal.id, None, None)
+                .await
+                .unwrap();
+
+        // Diversity cap keeps max 2 Countryle templates + 1 Wordle = 3 total (not all 4 Countryle dupes)
+        assert_eq!(samples.len(), 3, "expected diversity-capped 3 samples, got {samples:?}");
+        assert!(samples.iter().any(|s| s.matched_queries.iter().any(|q| q == "#Countryle")));
+        assert!(samples.iter().any(|s| s.matched_queries.iter().any(|q| q == "Wordle")));
+
+        // Explicitly approve the retrieved samples
+        let _ = approve_proposal_context(&db, proposal.id, None).await.unwrap();
+
+        // Now implement_proposal replays the approved real samples inside the Self-Testing Harness,
+        // catches the crash on real Countryle message, and auto-repairs on attempt 2!
+        let llm = LlmClient::new(
+            "openai",
+            "gpt-4o-mini".into(),
+            "sk-test".into(),
+            Some(server.uri()),
+            false,
+        )
+        .unwrap();
+
+        let built = implement_proposal(&db, &llm, None, proposal.id, 3, &test_limits(), 3)
+            .await
+            .unwrap();
+        assert!(built.harness.passed);
+        assert!(built.repaired, "harness should have caught crash on real approved sample and repaired");
+        assert!(built
+            .harness
+            .checks
+            .iter()
+            .any(|c| c.name == "real_samples:onMessage" && c.ok));
     }
 }
