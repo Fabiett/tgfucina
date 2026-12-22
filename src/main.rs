@@ -13,6 +13,7 @@ use tgfucina::llm::{AnthropicOverrideConfig, LlmClient};
 use tgfucina::runner::Runner;
 use tgfucina::scheduler;
 use tgfucina::tg::{convert_grammers_message, AuthManager, FileSession, GrammersGateway, TgGateway};
+use tgfucina::worker_pool::{convert_bot_message, WorkerEventSink};
 use tokio::sync::watch;
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
@@ -149,8 +150,22 @@ async fn main() -> Result<()> {
 
     // Initialize Control Bot (Threaded DM Interface, 6 dedicated owner topics)
     runner.control_bot.initialize(me.id).await;
+    let control_bot_id = runner.control_bot.bot_id().await;
+
+    // Initialize Worker Bot Pool (`bot:<alias>`) — shares getUpdates stream if same token as Control Bot
+    runner
+        .worker_pool
+        .set_shared_control_bot_id(control_bot_id)
+        .await;
+    runner.worker_pool.set_sink(runner.clone()).await;
+    runner
+        .worker_pool
+        .seed_and_start_all(&config.worker_bots_env)
+        .await;
+
     if runner.control_bot.is_configured() {
         let cb_runner = runner.clone();
+        let owner_uid = me.id;
         tokio::spawn(async move {
             let mut offset: i64 = 0;
             loop {
@@ -158,6 +173,37 @@ async fn main() -> Result<()> {
                     Ok(updates) => {
                         for upd in updates {
                             offset = upd.update_id + 1;
+                            // Multiplex group/channel updates to WorkerPool when sharing token with Control Bot
+                            if let Some(cb_bot_id) = cb_runner.control_bot.bot_id().await {
+                                if let Some(alias) =
+                                    cb_runner.worker_pool.alias_for_bot_id(cb_bot_id).await
+                                {
+                                    if let Some(ref msg) = upd.message {
+                                        if msg.chat.id != owner_uid {
+                                            if !msg.is_forwarded()
+                                                && !msg
+                                                    .from
+                                                    .as_ref()
+                                                    .is_some_and(|u| u.id == cb_bot_id)
+                                            {
+                                                let tg_msg = convert_bot_message(msg);
+                                                cb_runner.on_worker_message(&alias, tg_msg).await;
+                                            }
+                                            continue;
+                                        }
+                                    }
+                                    if let Some(ref cb) = upd.callback_query {
+                                        if cb
+                                            .message
+                                            .as_ref()
+                                            .is_some_and(|m| m.chat.id != owner_uid)
+                                        {
+                                            cb_runner.on_worker_callback(&alias, cb.clone()).await;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
                             commands::handle_control_bot_update(&cb_runner, upd).await;
                         }
                     }
@@ -169,13 +215,6 @@ async fn main() -> Result<()> {
             }
         });
     }
-
-    // Initialize Worker Bot Pool (`bot:<alias>`)
-    runner.worker_pool.set_sink(runner.clone()).await;
-    runner
-        .worker_pool
-        .seed_and_start_all(&config.worker_bots_env)
-        .await;
 
     // Start cron scheduler & maintenance tasks
     scheduler::spawn_background_tasks(runner.clone());

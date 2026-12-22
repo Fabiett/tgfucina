@@ -184,7 +184,8 @@ pub trait WorkerEventSink: Send + Sync {
 
 struct RunningWorker {
     gateway: Arc<WorkerBotGateway>,
-    task: JoinHandle<()>,
+    bot_id: i64,
+    task: Option<JoinHandle<()>>,
 }
 
 pub struct WorkerPool {
@@ -193,6 +194,7 @@ pub struct WorkerPool {
     force_ipv4: bool,
     workers: RwLock<HashMap<String, RunningWorker>>,
     sink: RwLock<Option<Arc<dyn WorkerEventSink>>>,
+    shared_control_bot_id: RwLock<Option<i64>>,
 }
 
 impl WorkerPool {
@@ -203,7 +205,19 @@ impl WorkerPool {
             force_ipv4,
             workers: RwLock::new(HashMap::new()),
             sink: RwLock::new(None),
+            shared_control_bot_id: RwLock::new(None),
         })
+    }
+
+    pub async fn set_shared_control_bot_id(&self, bot_id: Option<i64>) {
+        *self.shared_control_bot_id.write().await = bot_id;
+    }
+
+    pub async fn alias_for_bot_id(&self, bot_id: i64) -> Option<String> {
+        let map = self.workers.read().await;
+        map.iter()
+            .find(|(_, w)| w.bot_id == bot_id)
+            .map(|(alias, _)| alias.clone())
     }
 
     pub async fn set_sink(&self, sink: Arc<dyn WorkerEventSink>) {
@@ -271,7 +285,9 @@ impl WorkerPool {
                 .collect();
             for alias in to_remove {
                 if let Some(running) = map.remove(&alias) {
-                    running.task.abort();
+                    if let Some(task) = running.task {
+                        task.abort();
+                    }
                     let _ = self
                         .db
                         .update_worker_bot_runtime(&alias, None, None, None, "stopped", None)
@@ -296,7 +312,9 @@ impl WorkerPool {
     pub async fn restart_worker(self: &Arc<Self>, alias: &str) -> Result<()> {
         let key = alias.trim().to_lowercase();
         if let Some(running) = self.workers.write().await.remove(&key) {
-            running.task.abort();
+            if let Some(task) = running.task {
+                task.abort();
+            }
         }
         let row = self
             .db
@@ -379,47 +397,61 @@ impl WorkerPool {
             self.db.clone(),
         ));
 
-        let pool_ref = self.clone();
-        let poll_alias = alias.clone();
-        let bot_uid = me.id;
-        let task = tokio::spawn(async move {
-            let mut offset: i64 = 0;
-            loop {
-                match api.get_updates(offset, 25).await {
-                    Ok(updates) => {
-                        for upd in updates {
-                            offset = upd.update_id + 1;
-                            if let Some(msg) = upd.message {
-                                // Ignore forwarded messages and self-messages
-                                if msg.is_forwarded() {
-                                    continue;
-                                }
-                                if msg.from.as_ref().is_some_and(|u| u.id == bot_uid) {
-                                    continue;
-                                }
-                                let tg_msg = convert_bot_message(&msg);
-                                if let Some(sink) = pool_ref.sink.read().await.clone() {
-                                    sink.on_worker_message(&poll_alias, tg_msg).await;
-                                }
-                            } else if let Some(cb) = upd.callback_query {
-                                if let Some(sink) = pool_ref.sink.read().await.clone() {
-                                    sink.on_worker_callback(&poll_alias, cb).await;
+        let shared_with_control = *self.shared_control_bot_id.read().await == Some(me.id);
+        let task = if shared_with_control {
+            tracing::info!(
+                alias = %alias,
+                bot_id = me.id,
+                "Worker bot shares token with Control Bot — multiplexing single getUpdates stream"
+            );
+            None
+        } else {
+            let pool_ref = self.clone();
+            let poll_alias = alias.clone();
+            let bot_uid = me.id;
+            Some(tokio::spawn(async move {
+                let mut offset: i64 = 0;
+                loop {
+                    match api.get_updates(offset, 25).await {
+                        Ok(updates) => {
+                            for upd in updates {
+                                offset = upd.update_id + 1;
+                                if let Some(msg) = upd.message {
+                                    // Ignore forwarded messages and self-messages
+                                    if msg.is_forwarded() {
+                                        continue;
+                                    }
+                                    if msg.from.as_ref().is_some_and(|u| u.id == bot_uid) {
+                                        continue;
+                                    }
+                                    let tg_msg = convert_bot_message(&msg);
+                                    if let Some(sink) = pool_ref.sink.read().await.clone() {
+                                        sink.on_worker_message(&poll_alias, tg_msg).await;
+                                    }
+                                } else if let Some(cb) = upd.callback_query {
+                                    if let Some(sink) = pool_ref.sink.read().await.clone() {
+                                        sink.on_worker_callback(&poll_alias, cb).await;
+                                    }
                                 }
                             }
                         }
-                    }
-                    Err(err) => {
-                        tracing::warn!(alias = %poll_alias, error = %err, "Worker bot getUpdates failed; retrying in 5s");
-                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        Err(err) => {
+                            tracing::warn!(alias = %poll_alias, error = %err, "Worker bot getUpdates failed; retrying in 5s");
+                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                        }
                     }
                 }
-            }
-        });
+            }))
+        };
 
-        self.workers
-            .write()
-            .await
-            .insert(alias, RunningWorker { gateway, task });
+        self.workers.write().await.insert(
+            alias,
+            RunningWorker {
+                gateway,
+                bot_id: me.id,
+                task,
+            },
+        );
         Ok(())
     }
 }

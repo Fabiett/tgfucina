@@ -106,6 +106,7 @@ pub struct ControlBot {
     api: Option<BotApiClient>,
     db: Db,
     owner_user_id: RwLock<Option<i64>>,
+    bot_id: RwLock<Option<i64>>,
     bot_username: RwLock<Option<String>>,
     topics: RwLock<HashMap<ControlTopic, i64>>,
     threaded_mode: AtomicBool,
@@ -121,6 +122,7 @@ impl ControlBot {
             api: None,
             db,
             owner_user_id: RwLock::new(None),
+            bot_id: RwLock::new(None),
             bot_username: RwLock::new(None),
             topics: RwLock::new(HashMap::new()),
             threaded_mode: AtomicBool::new(false),
@@ -141,6 +143,7 @@ impl ControlBot {
             api: Some(api),
             db,
             owner_user_id: RwLock::new(owner_user_id),
+            bot_id: RwLock::new(None),
             bot_username: RwLock::new(None),
             topics: RwLock::new(HashMap::new()),
             threaded_mode: AtomicBool::new(false),
@@ -160,6 +163,10 @@ impl ControlBot {
 
     pub async fn owner_id(&self) -> Option<i64> {
         *self.owner_user_id.read().await
+    }
+
+    pub async fn bot_id(&self) -> Option<i64> {
+        *self.bot_id.read().await
     }
 
     pub async fn topic_thread_id(&self, topic: ControlTopic) -> Option<i64> {
@@ -184,6 +191,7 @@ impl ControlBot {
 
         match api.get_me().await {
             Ok(me) => {
+                *self.bot_id.write().await = Some(me.id);
                 *self.bot_username.write().await = me.username.clone();
                 tracing::info!(
                     bot_id = me.id,
