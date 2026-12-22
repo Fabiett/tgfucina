@@ -2,11 +2,19 @@ pub mod anthropic;
 pub mod gemini;
 pub mod openai;
 
+use regex::Regex;
 use reqwest::{Client, RequestBuilder, Response};
+use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::net::{IpAddr, Ipv4Addr};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::RwLock;
+
+const FALLBACK_ANTHROPIC_OPUS: &str = "claude-opus-4-6";
+const FALLBACK_ANTHROPIC_SONNET: &str = "claude-sonnet-4-6";
+const FALLBACK_ANTHROPIC_HAIKU: &str = "claude-haiku-4-5";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Provider {
@@ -90,6 +98,8 @@ pub struct LlmResponse {
 pub enum LlmError {
     #[error("LLM API key is not configured (set LLM_API_KEY in .env)")]
     MissingApiKey,
+    #[error("Anthropic model requested, but ANTHROPIC_API_KEY is not configured in .env")]
+    MissingAnthropicApiKey,
     #[error("Unsupported LLM provider: {0}")]
     UnsupportedProvider(String),
     #[error("Provider {provider} authentication error (HTTP {status}): {message}")]
@@ -120,6 +130,7 @@ impl LlmError {
     pub fn error_code(&self) -> &'static str {
         match self {
             Self::MissingApiKey => "missing_api_key",
+            Self::MissingAnthropicApiKey => "missing_anthropic_api_key",
             Self::UnsupportedProvider(_) => "unsupported_provider",
             Self::AuthError { .. } => "auth_error",
             Self::RateLimited { .. } => "rate_limited",
@@ -130,6 +141,55 @@ impl LlmError {
     }
 }
 
+/// Secondary Anthropic configuration used only when explicitly requested in a prompt or UI override.
+#[derive(Clone)]
+pub struct AnthropicOverrideConfig {
+    pub api_key: String,
+    pub default_model: String,
+    pub sonnet_model: Option<String>,
+    pub haiku_model: Option<String>,
+    pub base_url: String,
+    discovered_cache: Arc<RwLock<HashMap<String, String>>>,
+}
+
+impl AnthropicOverrideConfig {
+    pub fn new(
+        api_key: String,
+        default_model: String,
+        sonnet_model: Option<String>,
+        haiku_model: Option<String>,
+        base_url: Option<String>,
+    ) -> Self {
+        Self {
+            api_key,
+            default_model: if default_model.trim().is_empty() {
+                "opus-latest".to_string()
+            } else {
+                default_model.trim().to_string()
+            },
+            sonnet_model: sonnet_model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            haiku_model: haiku_model
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            base_url: base_url
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| Provider::Anthropic.default_base_url().to_string()),
+            discovered_cache: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnthropicModelSelection {
+    DefaultOpus,
+    Sonnet,
+    Haiku,
+    Explicit(String),
+}
+
 #[derive(Clone)]
 pub struct LlmClient {
     http: Client,
@@ -138,6 +198,7 @@ pub struct LlmClient {
     api_key: String,
     base_url: String,
     reasoning_effort: Option<String>,
+    anthropic_override: Option<AnthropicOverrideConfig>,
 }
 
 impl LlmClient {
@@ -180,12 +241,139 @@ impl LlmClient {
             api_key,
             base_url,
             reasoning_effort,
+            anthropic_override: None,
         })
     }
 
     pub fn with_reasoning_effort(mut self, effort: Option<String>) -> Self {
         self.reasoning_effort = effort;
         self
+    }
+
+    pub fn with_anthropic_override(mut self, cfg: AnthropicOverrideConfig) -> Self {
+        if !cfg.api_key.trim().is_empty() {
+            self.anthropic_override = Some(cfg);
+        }
+        self
+    }
+
+    pub fn has_anthropic_override(&self) -> bool {
+        self.anthropic_override
+            .as_ref()
+            .is_some_and(|c| !c.api_key.trim().is_empty())
+    }
+
+    pub fn anthropic_default_model(&self) -> Option<&str> {
+        self.anthropic_override
+            .as_ref()
+            .map(|c| c.default_model.as_str())
+    }
+
+    /// Resolves which LLM client to use for a prompt:
+    /// - By default returns `self.clone()` (the configured open model).
+    /// - If `explicit_override` or an Italian/English prompt directive asks for Anthropic/Claude,
+    ///   returns a cloned client configured for `Provider::Anthropic` (defaulting to Opus latest).
+    pub async fn resolve_for_prompt(
+        &self,
+        prompt: &str,
+        explicit_override: Option<&str>,
+    ) -> Result<LlmClient, LlmError> {
+        let selection = if let Some(raw_ov) = explicit_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default") && !s.eq_ignore_ascii_case("open"))
+        {
+            Some(parse_anthropic_selection_token(raw_ov))
+        } else {
+            detect_anthropic_prompt_request(prompt)
+        };
+
+        let Some(sel) = selection else {
+            return Ok(self.clone());
+        };
+
+        let Some(ref cfg) = self.anthropic_override else {
+            return Err(LlmError::MissingAnthropicApiKey);
+        };
+        if cfg.api_key.trim().is_empty() {
+            return Err(LlmError::MissingAnthropicApiKey);
+        }
+
+        let resolved_model = self.resolve_anthropic_model(cfg, sel).await;
+        tracing::info!(
+            provider = "anthropic",
+            model = %resolved_model,
+            "Routing request to Anthropic override as requested"
+        );
+
+        Ok(LlmClient {
+            http: self.http.clone(),
+            provider: Provider::Anthropic,
+            model: resolved_model,
+            api_key: cfg.api_key.clone(),
+            base_url: cfg.base_url.clone(),
+            reasoning_effort: None,
+            anthropic_override: self.anthropic_override.clone(),
+        })
+    }
+
+    async fn resolve_anthropic_model(
+        &self,
+        cfg: &AnthropicOverrideConfig,
+        sel: AnthropicModelSelection,
+    ) -> String {
+        match sel {
+            AnthropicModelSelection::Explicit(id) => id,
+            AnthropicModelSelection::Sonnet => {
+                if let Some(ref pinned) = cfg.sonnet_model {
+                    return pinned.clone();
+                }
+                self.discover_or_fallback(cfg, "sonnet", FALLBACK_ANTHROPIC_SONNET)
+                    .await
+            }
+            AnthropicModelSelection::Haiku => {
+                if let Some(ref pinned) = cfg.haiku_model {
+                    return pinned.clone();
+                }
+                self.discover_or_fallback(cfg, "haiku", FALLBACK_ANTHROPIC_HAIKU)
+                    .await
+            }
+            AnthropicModelSelection::DefaultOpus => {
+                let d = cfg.default_model.trim();
+                let low = d.to_lowercase();
+                if !d.is_empty()
+                    && low != "opus-latest"
+                    && low != "latest"
+                    && low != "opus"
+                    && low != "auto"
+                {
+                    return d.to_string();
+                }
+                self.discover_or_fallback(cfg, "opus", FALLBACK_ANTHROPIC_OPUS)
+                    .await
+            }
+        }
+    }
+
+    async fn discover_or_fallback(
+        &self,
+        cfg: &AnthropicOverrideConfig,
+        family: &str,
+        fallback: &str,
+    ) -> String {
+        {
+            let guard = cfg.discovered_cache.read().await;
+            if let Some(cached) = guard.get(family) {
+                return cached.clone();
+            }
+        }
+        if let Some(found) =
+            anthropic::discover_latest_model(&self.http, &cfg.base_url, &cfg.api_key, family).await
+        {
+            let mut guard = cfg.discovered_cache.write().await;
+            guard.insert(family.to_string(), found.clone());
+            return found;
+        }
+        fallback.to_string()
     }
 
     pub fn provider_name(&self) -> &'static str {
@@ -380,6 +568,64 @@ pub(crate) fn map_http_error(provider: &str, model: &str, status: u16, body: &st
     }
 }
 
+pub fn parse_anthropic_selection_token(raw: &str) -> AnthropicModelSelection {
+    let low = raw.trim().to_lowercase();
+    if low.starts_with("claude-") && low != "claude-opus" && low != "claude-sonnet" && low != "claude-haiku" {
+        return AnthropicModelSelection::Explicit(raw.trim().to_string());
+    }
+    if low.contains("sonnet") {
+        AnthropicModelSelection::Sonnet
+    } else if low.contains("haiku") {
+        AnthropicModelSelection::Haiku
+    } else {
+        AnthropicModelSelection::DefaultOpus
+    }
+}
+
+/// Detects whether the user explicitly asked to use an Anthropic / Claude model in their prompt
+/// (supporting both Italian and English directives as well as `@claude`/`@anthropic`/`@opus`/`@sonnet`/`@haiku`).
+pub fn detect_anthropic_prompt_request(prompt: &str) -> Option<AnthropicModelSelection> {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Explicit full model ID like `claude-opus-4-6`, `claude-sonnet-5-6`, `claude-haiku-4-5`
+    let explicit_id_re =
+        Regex::new(r"(?i)\b(claude-(?:opus|sonnet|haiku|fable)-[0-9][a-z0-9._-]*)\b").ok()?;
+    if let Some(cap) = explicit_id_re.captures(trimmed) {
+        if let Some(m) = cap.get(1) {
+            return Some(AnthropicModelSelection::Explicit(m.as_str().to_string()));
+        }
+    }
+
+    // 2. Direct shorthand tags: @anthropic, @claude, @opus, @sonnet, @haiku, [anthropic], [claude]
+    let tag_re = Regex::new(r"(?i)(?:^|\s)[@\[]\s*(anthropic|claude|opus|sonnet|haiku)\s*\]?\b").ok()?;
+    if let Some(cap) = tag_re.captures(trimmed) {
+        if let Some(m) = cap.get(1) {
+            return Some(parse_anthropic_selection_token(m.as_str()));
+        }
+    }
+
+    // 3. Natural-language directives in Italian or English
+    let directive_re = Regex::new(
+        r"(?i)\b(?:usa|usando|con|via|preferisci|passa\s+a|use|using|with|switch\s+to)\s+(?:un\s+|il\s+|a\s+|an\s+|the\s+)?(?:modello\s+)?(?:di\s+)?(anthropic|claude|opus|sonnet|haiku)(?:\s+(opus|sonnet|haiku|latest))?\b|\b(?:modello\s+(?:di\s+)?(anthropic|claude)|(?:anthropic|claude)\s+model)(?:\s+(opus|sonnet|haiku|latest))?\b",
+    )
+    .ok()?;
+    if let Some(cap) = directive_re.captures(trimmed) {
+        let tier = cap
+            .get(2)
+            .or_else(|| cap.get(4))
+            .or_else(|| cap.get(1))
+            .or_else(|| cap.get(3))
+            .map(|m| m.as_str())
+            .unwrap_or("opus");
+        return Some(parse_anthropic_selection_token(tier));
+    }
+
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -518,5 +764,113 @@ mod tests {
 
         assert_eq!(resp.text, "{\"title\":\"Recovered\"}");
         assert!(resp.reasoning.unwrap().contains("Finished reasoning cleanly."));
+    }
+
+    #[tokio::test]
+    async fn anthropic_prompt_routing_defaults_to_open_and_overrides_on_request() {
+        let open_server = MockServer::start().await;
+        let anth_server = MockServer::start().await;
+
+        // Open model mock
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{ "message": { "content": "from-open-model" } }],
+                "usage": { "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 }
+            })))
+            .mount(&open_server)
+            .await;
+
+        // Anthropic /v1/models discovery mock (returns newest opus!)
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [
+                    { "id": "claude-opus-4-5", "created_at": "2025-11-01T00:00:00Z" },
+                    { "id": "claude-opus-5-6", "created_at": "2026-10-01T00:00:00Z" },
+                    { "id": "claude-sonnet-5-6", "created_at": "2026-10-01T00:00:00Z" }
+                ]
+            })))
+            .mount(&anth_server)
+            .await;
+
+        // Anthropic /v1/messages mock
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .and(header("x-api-key", "sk-ant-test"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [
+                    { "type": "thinking", "thinking": "Checking requirements" },
+                    { "type": "text", "text": "from-anthropic-opus" }
+                ],
+                "usage": { "input_tokens": 10, "output_tokens": 12 }
+            })))
+            .mount(&anth_server)
+            .await;
+
+        let base = LlmClient::new(
+            "hetzner",
+            "zai-org/GLM-5.3-Flash".into(),
+            "hz-key".into(),
+            Some(open_server.uri()),
+            false,
+        )
+        .unwrap();
+
+        // Without ANTHROPIC_API_KEY configured, asking for Claude returns MissingAnthropicApiKey
+        let err = base
+            .resolve_for_prompt("usa claude per creare questo script", None)
+            .await
+            .err()
+            .expect("expected MissingAnthropicApiKey");
+        assert_eq!(err.error_code(), "missing_anthropic_api_key");
+
+        // With Anthropic override configured: normal prompt stays on open model
+        let client = base.with_anthropic_override(AnthropicOverrideConfig::new(
+            "sk-ant-test".into(),
+            "opus-latest".into(),
+            None,
+            None,
+            Some(anth_server.uri()),
+        ));
+
+        let open_resolved = client
+            .resolve_for_prompt("crea uno script per tracciare i punteggi", None)
+            .await
+            .unwrap();
+        assert_eq!(open_resolved.provider_name(), "hetzner");
+        assert_eq!(open_resolved.model_name(), "zai-org/GLM-5.3-Flash");
+
+        // Italian request for Anthropic defaults to discovered Opus latest (`claude-opus-5-6`)
+        let anth_resolved = client
+            .resolve_for_prompt("usa un modello anthropic per creare questo script", None)
+            .await
+            .unwrap();
+        assert_eq!(anth_resolved.provider_name(), "anthropic");
+        assert_eq!(anth_resolved.model_name(), "claude-opus-5-6");
+
+        let resp = anth_resolved
+            .complete(&LlmRequest {
+                system_prompt: "test".into(),
+                messages: vec![ChatTurn {
+                    role: Role::User,
+                    content: "hi".into(),
+                }],
+                temperature: 0.2,
+                max_output_tokens: 128,
+                json_mode: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.text, "from-anthropic-opus");
+        assert_eq!(resp.reasoning.as_deref(), Some("Checking requirements"));
+
+        // Tier override: Sonnet
+        let sonnet_resolved = client
+            .resolve_for_prompt("con claude sonnet scrivi il codice", None)
+            .await
+            .unwrap();
+        assert_eq!(sonnet_resolved.model_name(), "claude-sonnet-5-6");
     }
 }

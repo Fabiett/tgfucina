@@ -1,6 +1,6 @@
 use crate::db::{
     BuildTraceRow, Db, FixProposalRow, NewBuildTrace, NewFixProposal, NewLlmUsage, NewProposal,
-    NewScript, ProposalRow, ScriptRow, ScriptUpdate,
+    NewScript, ProposalRow, ScriptRow, ScriptScopeRow, ScriptUpdate,
 };
 use crate::format::{escape_html, truncate_chars};
 use crate::harness::{run_self_test_harness, HarnessReport};
@@ -8,9 +8,9 @@ use crate::llm::{ChatTurn, LlmClient, LlmRequest, Role};
 use crate::sandbox::capabilities::parse_capabilities;
 use crate::sandbox::db::SandboxDb;
 use crate::sandbox::{
-    execute_script, validate_script, EntryPoint, ExecutionResult, SandboxLimits,
+    execute_script_in_scope, validate_script, EntryPoint, ExecutionResult, SandboxLimits,
 };
-use crate::tg::{TgGateway, TgMessage};
+use crate::tg::{HistoryQuery, ScriptScope, TgGateway, TgMessage};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use cron::Schedule;
@@ -186,31 +186,74 @@ pub struct SelfCheckResult {
     pub trace_id: Option<i64>,
 }
 
-const ASK_SYSTEM_PROMPT: &str = r#"You are tgfucina's read-only assistant answering the user's questions about their Telegram scripts — such as where/when a script is able to run, what it does, its capabilities, its SQLite/KV data, why it did or didn't trigger, or how it interacts with messages.
+const MAX_ASK_TOOL_ROUNDS: usize = 5;
 
-Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
+const ASK_SYSTEM_PROMPT: &str = r#"You are tgfucina's read-only assistant with live READ-ONLY access to Telegram MTProto APIs and script metadata/SandboxDBs.
+You answer the user's questions about Telegram chats, channels, groups, forum topics, recent/searched messages, OR any script (where/when it can run, its scopes, triggers, capabilities, code, DB/KV state, and runs).
+
+You MUST reply with ONLY a valid JSON object matching ONE of these two exact schemas (no markdown fences, no commentary outside JSON):
+
+1) When you need live read-only data from Telegram or a script's SandboxDB:
 {
-  "reasoning": "Brief step-by-step analysis checking the script metadata, scope lock, status, triggers, capabilities, code, and host rules.",
+  "reasoning": "Why you are calling this read-only tool.",
+  "tool_call": {
+    "name": "list_dialogs" | "list_forum_topics" | "get_messages" | "get_message" | "search_messages" | "get_script_details" | "query_script_db",
+    "args": { ... }
+  }
+}
+
+2) When you have enough verified data to answer the user:
+{
+  "reasoning": "Brief step-by-step analysis of the gathered facts.",
   "answer": "Clear, concise, accurate natural-language reply in the SAME language the user asked in. Plain text only (no raw HTML tags; short bullet points or inline backticks are fine)."
 }
 
+AVAILABLE READ-ONLY TOOLS (strictly read-only; zero writes exist):
+- `list_dialogs`: `{ "filter"?: string, "limit"?: number (1..150), "refresh"?: boolean }` — Lists Telegram chats/channels/groups with exact `chat_id`, `title`, `chat_type`, `username`, `is_forum`. Set `refresh: true` if a channel/chat is missing from cache or you need up-to-date dialogs!
+- `list_forum_topics`: `{ "chat_id": number, "limit"?: number (1..50) }` — Fetches live Forum Topics (`thread_id`, `title`) for a forum supergroup.
+- `get_messages`: `{ "chat_id": number, "thread_id"?: number|null, "limit"?: number (1..40), "since_hours"?: number }` — Reads recent messages from a chat/channel/topic live via MTProto.
+- `get_message`: `{ "chat_id": number, "msg_id": number }` — Fetches a single Telegram message by ID live.
+- `search_messages`: `{ "chat_id": number, "thread_id"?: number|null, "query": string, "limit"?: number (1..25) }` — Searches messages in a chat/channel/topic live.
+- `get_script_details`: `{ "script_id": number }` — Reads full metadata, all attached scopes, code, revisions, KV keys, and recent runs for a script.
+- `query_script_db`: `{ "script_id": number, "sql": string }` — Runs a strictly read-only `SELECT`/`WITH` query on a script's isolated SQLite SandboxDB (max 50 rows).
+
 HOST RUNTIME RULES (enforced in Rust — scripts cannot bypass these):
-1. Scope lock: Every script is strictly locked to its configured `chat_id` and `thread_id`.
-   - If `thread_id > 0`: the script can ONLY trigger on and access that specific Forum Topic inside that chat.
-   - If `thread_id == 0`: locked to the General topic / non-forum chat of that `chat_id`.
-   - If `thread_id` is null: can run across all topics of that single `chat_id`, and NEVER in any other chat.
-2. Status: Only scripts with `status = "active"` run automatically on live messages or cron schedules. Scripts in `draft`, `paused`, or `errored` do NOT run live until activated with `.approve <id>`.
-3. Forwarded messages: The host runtime ignores ALL forwarded messages (`is_forwarded = true`) — neither commands nor `onMessage` scripts ever trigger on them.
-4. Non-retroactive by default: Scripts act only on new messages arriving after activation (`ctx.activated_at_unix`) unless explicitly written to backfill.
-5. Safety & branding: `delete_message` does not exist; outgoing bot messages are always stamped `⚒️ tgfucina`; `tg.editMessage` only edits messages previously sent by `tgfucina`; `tg.react(msgId, emoji)` supports any Telegram reaction emoji (defaulting to 🤖).
-6. Read-only mode: You are answering a question only — never claim you modified, approved, paused, or ran any script. If a change is needed, briefly mention the relevant command (e.g. `.approve <id>`, `.revise <id> <changes>`, `.check <id>`).
-7. Ground every detail strictly in the provided script metadata, code, DB state, and runs. Never invent behavior not present in the code."#;
+1. Scope lock & multi-channel import: Every script runs ONLY in its attached `script_scopes` (`chat_id` + optional `thread_id`).
+   - `thread_id > 0`: strictly that Forum Topic inside that chat.
+   - `thread_id == 0`: General topic / non-forum chat.
+   - `thread_id == null`: all topics of that single `chat_id`, never any other chat.
+   - Users can reuse a script in another channel via `.import <id> [clone|shared] [chat_id[:thread_id]]`:
+     - `clone` (default): creates a separate `draft` copy with its own isolated SandboxDB & KV.
+     - `shared`: attaches the channel to the SAME script & SandboxDB/KV (and `.unimport` detaches it).
+2. Status: Only `active` scripts run automatically on live messages or cron schedules (`draft`/`paused`/`errored` require `.approve <id>`).
+3. Forwarded messages: The host runtime ignores ALL forwarded messages (`is_forwarded = true`).
+4. Non-retroactive by default: New scripts act only on messages arriving after activation (`ctx.activated_at_unix`).
+5. Safety & branding: `delete_message` does not exist; outgoing bot messages are always stamped `⚒️ tgfucina`; `tg.editMessage` only edits bot-sent messages; `tg.react(msgId, emoji)` supports any Telegram emoji (default `🤖`).
+6. Read-only mode: Never claim you modified, imported, approved, or sent anything. Always ground every ID and fact strictly in the context or tool outputs — NEVER invent chat IDs, message content, or script behavior."#;
 
 #[derive(Debug, Clone, Deserialize)]
-struct AskSpec {
+struct AskToolCall {
+    name: String,
+    #[serde(default)]
+    args: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AskTurnSpec {
     #[serde(default)]
     reasoning: Option<String>,
-    answer: String,
+    #[serde(default)]
+    tool_call: Option<AskToolCall>,
+    #[serde(default)]
+    answer: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AskToolCallLog {
+    pub tool: String,
+    pub args_summary: String,
+    pub result_summary: String,
+    pub duration_ms: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,7 +262,24 @@ pub struct AskResult {
     pub focused_script_ids: Vec<i64>,
     pub answer: String,
     pub reasoning: String,
+    pub tool_calls: Vec<AskToolCallLog>,
     pub trace_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImportMode {
+    Shared,
+    Clone,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportResult {
+    pub mode: ImportMode,
+    pub source_script_id: i64,
+    pub script: ScriptRow,
+    pub scopes: Vec<ScriptScopeRow>,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -279,6 +339,18 @@ pub struct GenerateResult {
     pub traces: Vec<BuildTraceRow>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ContextSampleMessage {
+    pub chat_id: i64,
+    pub chat_title: String,
+    pub thread_id: i64,
+    pub msg_id: i32,
+    pub sender_name: String,
+    pub text: String,
+    pub date_unix: i64,
+    pub score: i32,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ProposalResult {
     pub proposal: ProposalRow,
@@ -328,6 +400,7 @@ pub async fn create_script_proposal(
     prompt: &str,
     replied_msg: Option<&TgMessage>,
 ) -> Result<ProposalResult> {
+    let active_llm = llm.resolve_for_prompt(prompt, None).await?;
     let scope_desc = format_scope_context(db, chat_id, thread_id).await?;
     let reply_block = format_reply_context(replied_msg);
     let user_msg = format!(
@@ -337,7 +410,7 @@ pub async fn create_script_proposal(
 
     let (spec, trace_ids) = call_proposal_llm(
         db,
-        llm,
+        &active_llm,
         "script_proposal",
         None,
         "proposal",
@@ -416,6 +489,7 @@ pub async fn steer_script_proposal(
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok());
     let reply_block = format_reply_context(extra_replied_msg.or(stored_reply.as_ref()));
+    let approved_samples_block = format_approved_group_samples(&existing);
 
     let mut history: Vec<PromptTurnRecord> =
         serde_json::from_str(&existing.prompt_history_json).unwrap_or_default();
@@ -423,7 +497,10 @@ pub async fn steer_script_proposal(
     let mut turns = Vec::new();
     for (i, item) in history.iter().enumerate() {
         let content = if i == 0 && item.role == "user" {
-            format!("{scope_desc}{reply_block}\n\nUser request:\n{}", item.text)
+            format!(
+                "{scope_desc}{reply_block}{approved_samples_block}\n\nUser request:\n{}",
+                item.text
+            )
         } else {
             item.text.clone()
         };
@@ -446,9 +523,10 @@ pub async fn steer_script_proposal(
         content: steer_msg,
     });
 
+    let active_llm = llm.resolve_for_prompt(steering_note, None).await?;
     let (spec, _trace_ids) = call_proposal_llm(
         db,
-        llm,
+        &active_llm,
         "script_proposal_steer",
         None,
         "proposal",
@@ -666,6 +744,7 @@ pub async fn implement_proposal(
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok());
     let reply_block = format_reply_context(replied_msg.as_ref());
+    let approved_samples_block = format_approved_group_samples(&proposal);
 
     let history: Vec<PromptTurnRecord> =
         serde_json::from_str(&proposal.prompt_history_json).unwrap_or_default();
@@ -678,12 +757,13 @@ pub async fn implement_proposal(
     let confirmed_spec_json = proposal.proposed_spec_json.as_deref().unwrap_or("{}");
 
     let user_msg = format!(
-        "{scope_desc}{reply_block}\n\nConfirmed Natural-Language Proposal:\n{confirmed_spec_json}\n\nUser Requirements & Steering:\n{combined_prompt}\n\nNow implement this exact confirmed proposal in JavaScript."
+        "{scope_desc}{reply_block}{approved_samples_block}\n\nConfirmed Natural-Language Proposal:\n{confirmed_spec_json}\n\nUser Requirements & Steering:\n{combined_prompt}\n\nNow implement this exact confirmed proposal in JavaScript."
     );
 
+    let active_llm = llm.resolve_for_prompt(&combined_prompt, None).await?;
     let res = synthesize_and_verify_with_harness(
         db,
-        llm,
+        &active_llm,
         live_tg,
         "script_generate",
         "proposal",
@@ -766,12 +846,13 @@ pub async fn generate_new_script(
     limits: &SandboxLimits,
     max_attempts: usize,
 ) -> Result<GenerateResult> {
+    let active_llm = llm.resolve_for_prompt(prompt, None).await?;
     let scope_desc = format_scope_context(db, chat_id, thread_id).await?;
     let user_msg = format!("{scope_desc}\n\nUser instruction:\n{prompt}");
 
     let (spec, harness, trace_ids) = synthesize_and_verify_with_harness(
         db,
-        llm,
+        &active_llm,
         live_tg,
         "script_generate",
         "script",
@@ -879,9 +960,10 @@ pub async fn revise_existing_script(
         inst = instruction
     );
 
+    let active_llm = llm.resolve_for_prompt(instruction, None).await?;
     let (spec, harness, _trace_ids) = synthesize_and_verify_with_harness(
         db,
-        llm,
+        &active_llm,
         live_tg,
         "script_revise",
         "script",
@@ -1260,9 +1342,10 @@ pub async fn steer_fix_proposal(
         ),
     });
 
+    let active_llm = llm.resolve_for_prompt(steering_note, None).await?;
     let (spec, _trace_ids) = call_fix_diagnosis_llm(
         db,
-        llm,
+        &active_llm,
         "error_diagnose_steer",
         Some(script.id),
         "fix",
@@ -1652,7 +1735,20 @@ pub async fn self_check_script_on_message(
         _ => EntryPoint::Run,
     };
 
-    let replay = execute_script(
+    let active_llm = llm
+        .resolve_for_prompt(expected_note.unwrap_or(""), None)
+        .await?;
+
+    let effective_scope = ScriptScope {
+        chat_id: target_msg.chat_id,
+        thread_id: if target_msg.thread_id > 0 {
+            Some(target_msg.thread_id)
+        } else {
+            script.thread_id
+        },
+    };
+
+    let replay = execute_script_in_scope(
         script,
         entry,
         Some(target_msg.clone()),
@@ -1660,7 +1756,8 @@ pub async fn self_check_script_on_message(
         limits.clone(),
         db.clone(),
         tg,
-        llm.clone(),
+        active_llm.clone(),
+        Some(effective_scope),
     )
     .await;
 
@@ -1760,7 +1857,9 @@ pub async fn self_check_script_on_message(
             json_mode: true,
         };
         let started = Instant::now();
-        let resp = complete_and_record_llm(db, llm, "script_self_check", Some(script.id), &req).await?;
+        let resp =
+            complete_and_record_llm(db, &active_llm, "script_self_check", Some(script.id), &req)
+                .await?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
         let cleaned = extract_json_object(&resp.text);
         match serde_json::from_str::<SelfCheckSpec>(cleaned) {
@@ -1822,8 +1921,8 @@ pub async fn self_check_script_on_message(
             entity_id: Some(script.id),
             stage: "self_check".into(),
             status: if verdict == "pass" { "ok" } else { "error" }.into(),
-            provider: Some(llm.provider_name().into()),
-            model: Some(llm.model_name().into()),
+            provider: Some(active_llm.provider_name().into()),
+            model: Some(active_llm.model_name().into()),
             duration_ms: llm_ms,
             tokens: total_tokens as i64,
             reasoning_text: cot.clone(),
@@ -1995,15 +2094,103 @@ async fn summarize_sandbox_state(
     sections.join("\n\n")
 }
 
-// ── Phase 5: Read-Only Natural-Language Questioning Mode (.ask / .q) ─────
+// ── Phase 5: Two-Mode Script Import & Read-Only Live Tool .ask ───────────
 
-/// Answers natural-language questions about one or all scripts using grounded
-/// metadata (resolved chat/topic scope, status, triggers, capabilities, JS code,
-/// SandboxDB/KV state, recent runs, pending fixes) without mutating any state.
+/// Imports an existing script into another Telegram chat/channel/topic in either:
+/// - `ImportMode::Shared`: attaches `(target_chat_id, target_thread_id)` directly to
+///   the SAME script & shared SandboxDB/KV (multi-channel execution).
+/// - `ImportMode::Clone`: clones the script into a fresh independent `draft` instance
+///   with its own isolated SandboxDB & KV namespace.
+pub async fn import_script_to_scope(
+    db: &Db,
+    source_script_id: i64,
+    target_chat_id: i64,
+    target_thread_id: Option<i64>,
+    mode: ImportMode,
+    custom_name: Option<&str>,
+) -> Result<ImportResult> {
+    let source = db
+        .get_script(source_script_id)
+        .await?
+        .with_context(|| format!("Source script #{source_script_id} not found"))?;
+
+    let caps_set = parse_capabilities(&source.capabilities())?;
+    validate_script(&source.code, &source.trigger_kind).await?;
+    let warnings = crate::sandbox::capabilities::capability_warnings(&caps_set);
+
+    match mode {
+        ImportMode::Shared => {
+            let _ = db
+                .add_script_scope(source.id, target_chat_id, target_thread_id)
+                .await?;
+            let scopes = db.list_script_scopes(source.id).await?;
+            Ok(ImportResult {
+                mode: ImportMode::Shared,
+                source_script_id: source.id,
+                script: source,
+                scopes,
+                warnings,
+            })
+        }
+        ImportMode::Clone => {
+            let canonical_caps: Vec<String> =
+                caps_set.iter().map(|c| c.as_str().to_string()).collect();
+            let name = custom_name
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_name)
+                .unwrap_or_else(|| source.name.clone());
+
+            let imported = db
+                .create_script(&NewScript {
+                    name,
+                    description: source.description.clone(),
+                    prompt: format!(
+                        "{}\n\n[Imported from Script #{} (v{})]",
+                        source.prompt, source.id, source.version
+                    ),
+                    code: source.code.clone(),
+                    chat_id: target_chat_id,
+                    thread_id: target_thread_id,
+                    trigger_kind: source.trigger_kind.clone(),
+                    cron_expr: source.cron_expr.clone(),
+                    match_regex: source.match_regex.clone(),
+                    capabilities: canonical_caps,
+                    max_writes_per_run: source.max_writes_per_run,
+                })
+                .await?;
+
+            let _ = db
+                .update_latest_revision_report(
+                    imported.id,
+                    imported.version,
+                    &format!("Imported from Script #{} (v{})", source.id, source.version),
+                    "import",
+                    None,
+                )
+                .await;
+
+            let scopes = db.list_script_scopes(imported.id).await?;
+            Ok(ImportResult {
+                mode: ImportMode::Clone,
+                source_script_id: source.id,
+                script: imported,
+                scopes,
+                warnings,
+            })
+        }
+    }
+}
+
+/// Answers natural-language questions about Telegram chats/channels/topics/messages
+/// and/or scripts using a bounded, Rust-enforced **read-only** Telegram MTProto &
+/// SandboxDB tool loop. Always uses the primary open model (never Anthropic override)
+/// and works cleanly with or without a target script.
 #[allow(clippy::too_many_arguments)]
 pub async fn ask_about_scripts(
     db: &Db,
     llm: &LlmClient,
+    tg: Option<Arc<dyn TgGateway>>,
     script_id: Option<i64>,
     current_chat_id: Option<i64>,
     current_thread_id: Option<i64>,
@@ -2016,6 +2203,44 @@ pub async fn ask_about_scripts(
         bail!("Question must not be empty");
     }
 
+    // Load cached chats/channels (LLM can also call `list_dialogs` with `refresh: true` live!)
+    let known_chats = db.list_chats().await.unwrap_or_default();
+    let mut chat_lines = Vec::new();
+    for c in known_chats.iter().take(80) {
+        let user_part = c
+            .username
+            .as_deref()
+            .map(|u| format!(" | @{u}"))
+            .unwrap_or_default();
+        let mut line = format!(
+            "- \"{}\" | chat_id={} | type={}{}{}",
+            truncate_chars(&c.title, 70),
+            c.chat_id,
+            c.chat_type,
+            user_part,
+            if c.is_forum != 0 { " | forum=true" } else { "" }
+        );
+        if c.is_forum != 0 {
+            if let Ok(topics) = db.list_topics(c.chat_id).await {
+                if !topics.is_empty() {
+                    let tlist = topics
+                        .iter()
+                        .take(10)
+                        .map(|t| format!("#{} \"{}\"", t.thread_id, truncate_chars(&t.title, 36)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    line.push_str(&format!(" | topics: {tlist}"));
+                }
+            }
+        }
+        chat_lines.push(line);
+    }
+    let chats_block = if chat_lines.is_empty() {
+        "(No cached chats yet — call tool `list_dialogs` with `{\"refresh\": true}` to fetch live from Telegram.)".to_string()
+    } else {
+        chat_lines.join("\n")
+    };
+
     let all_scripts = db.list_scripts().await?;
 
     let focused_scripts: Vec<ScriptRow> = if let Some(id) = script_id {
@@ -2025,41 +2250,27 @@ pub async fn ask_about_scripts(
             .with_context(|| format!("Script #{id} not found"))?;
         vec![s]
     } else if let Some(cid) = current_chat_id {
-        let exact: Vec<ScriptRow> = all_scripts
-            .iter()
-            .filter(|s| s.chat_id == cid && s.thread_id == current_thread_id)
-            .cloned()
-            .collect();
-        if !exact.is_empty() {
-            exact.into_iter().take(3).collect()
+        let in_scope = db
+            .list_scripts_for_scope(cid, current_thread_id)
+            .await
+            .unwrap_or_default();
+        if !in_scope.is_empty() {
+            in_scope.into_iter().take(2).collect()
         } else {
-            let chat_wide: Vec<ScriptRow> = all_scripts
-                .iter()
-                .filter(|s| s.chat_id == cid && s.thread_id.is_none())
-                .cloned()
-                .collect();
-            if !chat_wide.is_empty() {
-                chat_wide.into_iter().take(3).collect()
-            } else if all_scripts.len() <= 2 {
-                all_scripts.clone()
-            } else {
-                Vec::new()
-            }
+            Vec::new()
         }
-    } else if all_scripts.len() <= 2 {
-        all_scripts.clone()
     } else {
         Vec::new()
     };
 
     let focused_script_ids: Vec<i64> = focused_scripts.iter().map(|s| s.id).collect();
 
-    // Compact catalog of all scripts with resolved chat/topic names
+    // Compact catalog of all scripts with ALL attached scopes
     let mut catalog_lines = Vec::new();
     for s in all_scripts.iter().take(25) {
-        let scope_str = format_scope_one_line(db, s.chat_id, s.thread_id).await;
+        let scopes_desc = format_all_script_scopes_one_line(db, s).await;
         catalog_lines.push(format!(
-            "- #{} '{}' (v{}, status={}, trigger={}, cron={:?}, regex={:?}, caps={}, scope={}): {}",
+            "- #{} '{}' (v{}, status={}, trigger={}, cron={:?}, regex={:?}, caps={}, scopes=[{}]): {}",
             s.id,
             s.name,
             s.version,
@@ -2068,8 +2279,8 @@ pub async fn ask_about_scripts(
             s.cron_expr,
             s.match_regex,
             s.capabilities_json,
-            scope_str,
-            truncate_chars(&s.description, 160),
+            scopes_desc,
+            truncate_chars(&s.description, 150),
         ));
     }
     let catalog_block = if catalog_lines.is_empty() {
@@ -2078,55 +2289,9 @@ pub async fn ask_about_scripts(
         catalog_lines.join("\n")
     };
 
-    let pending_fixes = db.list_fix_proposals(20).await.unwrap_or_default();
-
-    // Detailed inspection for focused script(s)
     let mut detail_blocks = Vec::new();
     for s in &focused_scripts {
-        let scope_ctx = format_scope_context(db, s.chat_id, s.thread_id)
-            .await
-            .unwrap_or_else(|_| format!("chat_id={}, thread_id={:?}", s.chat_id, s.thread_id));
-        let state = summarize_sandbox_state(db, s, limits).await;
-        let script_fixes: Vec<String> = pending_fixes
-            .iter()
-            .filter(|f| f.script_id == s.id && f.status == "pending")
-            .map(|f| format!("- Pending Fix #F{}: {}", f.id, truncate_chars(&f.fix_summary, 160)))
-            .collect();
-        let fixes_block = if script_fixes.is_empty() {
-            "None".to_string()
-        } else {
-            script_fixes.join("\n")
-        };
-
-        detail_blocks.push(format!(
-            "=== Script #{id} '{name}' (v{ver}) ===\n\
-            Status: {status} (consecutive_errors={errs}, last_run_at={last_run:?}, next_run_at={next_run:?}, created_at={created})\n\
-            {scope_ctx}\n\
-            Trigger: {trig} | cron_expr: {cron:?} | match_regex: {regex:?} | max_writes_per_run: {max_w}\n\
-            Capabilities: {caps}\n\
-            Pending fixes:\n{fixes}\n\
-            Original prompt:\n{prompt}\n\
-            JavaScript code:\n```js\n{code}\n```\n\
-            Runtime state:\n{state}",
-            id = s.id,
-            name = s.name,
-            ver = s.version,
-            status = s.status,
-            errs = s.consecutive_errors,
-            last_run = s.last_run_at,
-            next_run = s.next_run_at,
-            created = s.created_at,
-            scope_ctx = scope_ctx,
-            trig = s.trigger_kind,
-            cron = s.cron_expr,
-            regex = s.match_regex,
-            max_w = s.max_writes_per_run,
-            caps = s.capabilities_json,
-            fixes = fixes_block,
-            prompt = truncate_chars(&s.prompt, 800),
-            code = truncate_chars(&s.code, 6000),
-            state = state,
-        ));
+        detail_blocks.push(format_script_inspection_block(db, s, limits).await);
     }
 
     let current_ctx_block = match current_chat_id {
@@ -2143,55 +2308,190 @@ pub async fn ask_about_scripts(
     let details_section = if detail_blocks.is_empty() {
         String::new()
     } else {
-        format!("\n\nDetailed Script Inspection:\n{}", detail_blocks.join("\n\n"))
+        format!("\n\nFocused Script Details:\n{}", detail_blocks.join("\n\n"))
     };
 
-    let user_prompt = format!(
-        "{current_ctx_block}All Scripts Catalog:\n{catalog_block}{details_section}{reply_block}\n\nUser Question:\n{q}"
+    let initial_prompt = format!(
+        "{current_ctx_block}Cached Chats, Channels & Forum Topics (use `list_dialogs` / `list_forum_topics` / `get_messages` / `search_messages` tools for live data):\n{chats_block}\n\nAll Scripts Catalog:\n{catalog_block}{details_section}{reply_block}\n\nUser Question:\n{q}"
     );
 
-    let req = LlmRequest {
-        system_prompt: ASK_SYSTEM_PROMPT.to_string(),
-        messages: vec![ChatTurn {
-            role: Role::User,
-            content: user_prompt,
-        }],
-        temperature: 0.2,
-        max_output_tokens: 2048,
-        json_mode: true,
-    };
-
-    let started = Instant::now();
-    let resp = complete_and_record_llm(
-        db,
-        llm,
-        "script_ask",
-        focused_script_ids.first().copied(),
-        &req,
-    )
-    .await?;
-    let elapsed_ms = started.elapsed().as_millis() as i64;
-
-    let cleaned = extract_json_object(&resp.text);
-    let (answer, cot) = match serde_json::from_str::<AskSpec>(cleaned) {
-        Ok(spec) => (
-            spec.answer.trim().to_string(),
-            combine_cot(resp.reasoning.as_deref(), spec.reasoning.as_deref()),
-        ),
-        Err(_) => (
-            resp.text.trim().to_string(),
-            resp.reasoning.clone().unwrap_or_default(),
-        ),
-    };
-
-    if answer.is_empty() {
-        bail!("LLM returned an empty answer");
-    }
+    let mut turns = vec![ChatTurn {
+        role: Role::User,
+        content: initial_prompt,
+    }];
+    let mut tool_calls_log: Vec<AskToolCallLog> = Vec::new();
+    let mut reasoning_parts: Vec<String> = Vec::new();
+    let mut final_answer = String::new();
+    let mut total_tokens_sum: u64 = 0;
+    let total_started = Instant::now();
 
     let (entity_kind, entity_id) = if focused_script_ids.len() == 1 {
         ("script", Some(focused_script_ids[0]))
     } else {
         ("ask", focused_script_ids.first().copied())
+    };
+
+    for round in 0..=MAX_ASK_TOOL_ROUNDS {
+        let req = LlmRequest {
+            system_prompt: ASK_SYSTEM_PROMPT.to_string(),
+            messages: turns.clone(),
+            temperature: 0.2,
+            max_output_tokens: 2048,
+            json_mode: true,
+        };
+        let resp = complete_and_record_llm(
+            db,
+            llm,
+            "script_ask",
+            focused_script_ids.first().copied(),
+            &req,
+        )
+        .await?;
+        total_tokens_sum = total_tokens_sum.saturating_add(resp.total_tokens);
+
+        let cleaned = extract_json_object(&resp.text);
+        let parsed = serde_json::from_str::<AskTurnSpec>(cleaned);
+
+        match parsed {
+            Ok(spec) => {
+                let turn_cot = combine_cot(resp.reasoning.as_deref(), spec.reasoning.as_deref());
+                if !turn_cot.is_empty() {
+                    reasoning_parts.push(turn_cot);
+                }
+
+                if let Some(ans) = spec.answer.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    final_answer = ans.to_string();
+                    break;
+                }
+
+                if let Some(tc) = spec.tool_call {
+                    if round == MAX_ASK_TOOL_ROUNDS {
+                        // Exhausted tool budget — force a final answer on next call
+                        turns.push(ChatTurn {
+                            role: Role::Assistant,
+                            content: resp.text,
+                        });
+                        turns.push(ChatTurn {
+                            role: Role::User,
+                            content: "Tool call budget reached. Provide your final JSON `{ \"reasoning\": \"...\", \"answer\": \"...\" }` now using the information already gathered.".to_string(),
+                        });
+                        let final_req = LlmRequest {
+                            system_prompt: ASK_SYSTEM_PROMPT.to_string(),
+                            messages: turns.clone(),
+                            temperature: 0.2,
+                            max_output_tokens: 2048,
+                            json_mode: true,
+                        };
+                        let final_resp = complete_and_record_llm(
+                            db,
+                            llm,
+                            "script_ask",
+                            focused_script_ids.first().copied(),
+                            &final_req,
+                        )
+                        .await?;
+                        total_tokens_sum = total_tokens_sum.saturating_add(final_resp.total_tokens);
+                        let fc = extract_json_object(&final_resp.text);
+                        final_answer = serde_json::from_str::<AskTurnSpec>(fc)
+                            .ok()
+                            .and_then(|s| s.answer)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| final_resp.text.trim().to_string());
+                        break;
+                    }
+
+                    let tool_started = Instant::now();
+                    let args_summary = truncate_chars(
+                        &serde_json::to_string(&tc.args).unwrap_or_else(|_| "{}".into()),
+                        180,
+                    );
+                    let tool_output = execute_ask_readonly_tool(
+                        db,
+                        tg.as_ref(),
+                        limits,
+                        &tc.name,
+                        &tc.args,
+                    )
+                    .await;
+                    let tool_ms = tool_started.elapsed().as_millis() as i64;
+                    let (ok_flag, output_str) = match tool_output {
+                        Ok(s) => (true, truncate_chars(&s, 5500)),
+                        Err(e) => (false, format!("{{\"error\": {:?}}}", e.to_string())),
+                    };
+                    let result_summary = truncate_chars(&output_str, 180);
+
+                    let _ = db
+                        .record_build_trace(&NewBuildTrace {
+                            entity_kind: entity_kind.into(),
+                            entity_id,
+                            stage: "ask_tool".into(),
+                            status: if ok_flag { "ok" } else { "error" }.into(),
+                            provider: None,
+                            model: Some(tc.name.clone()),
+                            duration_ms: tool_ms,
+                            tokens: 0,
+                            reasoning_text: String::new(),
+                            log_text: format!(
+                                "Tool: {}({})\nResult ({}ms):\n{}",
+                                tc.name,
+                                args_summary,
+                                tool_ms,
+                                truncate_chars(&output_str, 1200)
+                            ),
+                        })
+                        .await;
+
+                    tool_calls_log.push(AskToolCallLog {
+                        tool: tc.name.clone(),
+                        args_summary,
+                        result_summary,
+                        duration_ms: tool_ms,
+                    });
+
+                    turns.push(ChatTurn {
+                        role: Role::Assistant,
+                        content: resp.text,
+                    });
+                    turns.push(ChatTurn {
+                        role: Role::User,
+                        content: format!(
+                            "Read-only tool `{}` returned:\n{}\n\nContinue with another read-only `tool_call` if needed, or return the final `answer` JSON.",
+                            tc.name, output_str
+                        ),
+                    });
+                    continue;
+                }
+
+                // Neither answer nor tool_call present — fall back to raw text
+                final_answer = resp.text.trim().to_string();
+                break;
+            }
+            Err(_) => {
+                if let Some(r) = resp.reasoning.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    reasoning_parts.push(r.to_string());
+                }
+                final_answer = resp.text.trim().to_string();
+                break;
+            }
+        }
+    }
+
+    if final_answer.trim().is_empty() {
+        bail!("LLM returned an empty answer");
+    }
+
+    let cot = reasoning_parts.join("\n\n");
+    let elapsed_ms = total_started.elapsed().as_millis() as i64;
+    let tools_note = if tool_calls_log.is_empty() {
+        "none".to_string()
+    } else {
+        tool_calls_log
+            .iter()
+            .map(|t| format!("{}({}ms)", t.tool, t.duration_ms))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
 
     let trace_id = db
@@ -2203,13 +2503,14 @@ pub async fn ask_about_scripts(
             provider: Some(llm.provider_name().into()),
             model: Some(llm.model_name().into()),
             duration_ms: elapsed_ms,
-            tokens: resp.total_tokens as i64,
+            tokens: total_tokens_sum as i64,
             reasoning_text: cot.clone(),
             log_text: format!(
-                "Q: {}\nFocused scripts: {:?}\nA: {}",
+                "Q: {}\nTools: {}\nFocused scripts: {:?}\nA: {}",
                 truncate_chars(q, 240),
+                tools_note,
                 focused_script_ids,
-                truncate_chars(&answer, 500)
+                truncate_chars(&final_answer, 500)
             ),
         })
         .await
@@ -2218,10 +2519,379 @@ pub async fn ask_about_scripts(
     Ok(AskResult {
         question: q.to_string(),
         focused_script_ids,
-        answer,
+        answer: final_answer,
         reasoning: cot,
+        tool_calls: tool_calls_log,
         trace_id,
     })
+}
+
+async fn execute_ask_readonly_tool(
+    db: &Db,
+    tg: Option<&Arc<dyn TgGateway>>,
+    limits: &SandboxLimits,
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<String> {
+    match name.trim() {
+        "list_dialogs" => {
+            let filter = args
+                .get("filter")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty());
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 150) as usize;
+            let refresh = args
+                .get("refresh")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
+            let mut chats = if refresh {
+                Vec::new()
+            } else {
+                db.list_chats().await.unwrap_or_default()
+            };
+
+            let mut live_dialogs = None;
+            if refresh || chats.is_empty() {
+                if let Some(gateway) = tg {
+                    if let Ok(list) = gateway.list_dialogs(150).await {
+                        live_dialogs = Some(list);
+                        chats = db.list_chats().await.unwrap_or_default();
+                    }
+                }
+            }
+
+            // If a filter didn't match cached chats, try one live refresh automatically
+            if !refresh && filter.is_some() && live_dialogs.is_none() {
+                let needle = filter.as_deref().unwrap_or("");
+                let any_match = chats.iter().any(|c| {
+                    c.title.to_lowercase().contains(needle)
+                        || c.username
+                            .as_deref()
+                            .is_some_and(|u| u.to_lowercase().contains(needle))
+                });
+                if !any_match {
+                    if let Some(gateway) = tg {
+                        if let Ok(list) = gateway.list_dialogs(150).await {
+                            live_dialogs = Some(list);
+                            chats = db.list_chats().await.unwrap_or_default();
+                        }
+                    }
+                }
+            }
+
+            let items: Vec<serde_json::Value> = if !chats.is_empty() {
+                chats
+                    .into_iter()
+                    .filter(|c| match filter.as_deref() {
+                        Some(needle) => {
+                            c.title.to_lowercase().contains(needle)
+                                || c.username
+                                    .as_deref()
+                                    .is_some_and(|u| u.to_lowercase().contains(needle))
+                                || c.chat_id.to_string().contains(needle)
+                        }
+                        None => true,
+                    })
+                    .take(limit)
+                    .map(|c| {
+                        serde_json::json!({
+                            "chat_id": c.chat_id,
+                            "title": c.title,
+                            "chat_type": c.chat_type,
+                            "username": c.username,
+                            "is_forum": c.is_forum != 0,
+                        })
+                    })
+                    .collect()
+            } else if let Some(list) = live_dialogs {
+                list.into_iter()
+                    .filter(|c| match filter.as_deref() {
+                        Some(needle) => {
+                            c.title.to_lowercase().contains(needle)
+                                || c.username
+                                    .as_deref()
+                                    .is_some_and(|u| u.to_lowercase().contains(needle))
+                                || c.chat_id.to_string().contains(needle)
+                        }
+                        None => true,
+                    })
+                    .take(limit)
+                    .map(|c| {
+                        serde_json::json!({
+                            "chat_id": c.chat_id,
+                            "title": c.title,
+                            "chat_type": c.chat_type,
+                            "username": c.username,
+                            "is_forum": c.is_forum,
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            Ok(serde_json::to_string(&serde_json::json!({
+                "count": items.len(),
+                "dialogs": items,
+            }))?)
+        }
+        "list_forum_topics" => {
+            let chat_id = args
+                .get("chat_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("Missing numeric 'chat_id' argument"))?;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(50)
+                .clamp(1, 50) as usize;
+            let topics: Vec<serde_json::Value> = if let Some(gateway) = tg {
+                match gateway.list_forum_topics(chat_id, limit).await {
+                    Ok(live) => live
+                        .into_iter()
+                        .map(|t| serde_json::json!({ "thread_id": t.thread_id, "title": t.title }))
+                        .collect(),
+                    Err(_) => db
+                        .list_topics(chat_id)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|t| serde_json::json!({ "thread_id": t.thread_id, "title": t.title }))
+                        .collect(),
+                }
+            } else {
+                db.list_topics(chat_id)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|t| serde_json::json!({ "thread_id": t.thread_id, "title": t.title }))
+                    .collect()
+            };
+            Ok(serde_json::to_string(&serde_json::json!({
+                "chat_id": chat_id,
+                "topics": topics,
+            }))?)
+        }
+        "get_messages" => {
+            let gateway = tg.ok_or_else(|| anyhow!("Telegram gateway is unavailable"))?;
+            let chat_id = args
+                .get("chat_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("Missing numeric 'chat_id' argument"))?;
+            let thread_id = args.get("thread_id").and_then(|v| v.as_i64());
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(1, 40) as usize;
+            let since_unix = args
+                .get("since_hours")
+                .and_then(|v| v.as_f64())
+                .map(|h| Utc::now().timestamp() - (h.clamp(0.01, 24.0 * 90.0) * 3600.0) as i64);
+
+            let scope = ScriptScope { chat_id, thread_id };
+            let msgs = gateway
+                .get_messages(
+                    &scope,
+                    HistoryQuery {
+                        limit,
+                        offset_id: None,
+                        min_id: None,
+                        since_unix,
+                    },
+                )
+                .await?;
+            let compact: Vec<serde_json::Value> = msgs
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "thread_id": m.thread_id,
+                        "sender": m.sender_name,
+                        "username": m.sender_username,
+                        "outgoing": m.outgoing,
+                        "is_forwarded": m.is_forwarded,
+                        "date_unix": m.date_unix,
+                        "text": truncate_chars(&m.text, 300),
+                    })
+                })
+                .collect();
+            Ok(serde_json::to_string(&serde_json::json!({
+                "chat_id": chat_id,
+                "thread_id": thread_id,
+                "count": compact.len(),
+                "messages": compact,
+            }))?)
+        }
+        "get_message" => {
+            let gateway = tg.ok_or_else(|| anyhow!("Telegram gateway is unavailable"))?;
+            let chat_id = args
+                .get("chat_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("Missing numeric 'chat_id' argument"))?;
+            let msg_id = args
+                .get("msg_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("Missing numeric 'msg_id' argument"))?
+                as i32;
+            let msg = gateway.get_message_by_id(chat_id, msg_id).await?;
+            Ok(serde_json::to_string(&msg)?)
+        }
+        "search_messages" => {
+            let gateway = tg.ok_or_else(|| anyhow!("Telegram gateway is unavailable"))?;
+            let chat_id = args
+                .get("chat_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("Missing numeric 'chat_id' argument"))?;
+            let thread_id = args.get("thread_id").and_then(|v| v.as_i64());
+            let query = args
+                .get("query")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Missing non-empty 'query' argument"))?;
+            let limit = args
+                .get("limit")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(15)
+                .clamp(1, 25) as usize;
+            let scope = ScriptScope { chat_id, thread_id };
+            let msgs = gateway.search_messages(&scope, query, limit).await?;
+            let compact: Vec<serde_json::Value> = msgs
+                .into_iter()
+                .map(|m| {
+                    serde_json::json!({
+                        "id": m.id,
+                        "thread_id": m.thread_id,
+                        "sender": m.sender_name,
+                        "date_unix": m.date_unix,
+                        "is_forwarded": m.is_forwarded,
+                        "text": truncate_chars(&m.text, 280),
+                    })
+                })
+                .collect();
+            Ok(serde_json::to_string(&serde_json::json!({
+                "chat_id": chat_id,
+                "query": query,
+                "count": compact.len(),
+                "messages": compact,
+            }))?)
+        }
+        "get_script_details" => {
+            let script_id = args
+                .get("script_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("Missing numeric 'script_id' argument"))?;
+            let script = db
+                .get_script(script_id)
+                .await?
+                .with_context(|| format!("Script #{script_id} not found"))?;
+            Ok(format_script_inspection_block(db, &script, limits).await)
+        }
+        "query_script_db" => {
+            let script_id = args
+                .get("script_id")
+                .and_then(|v| v.as_i64())
+                .ok_or_else(|| anyhow!("Missing numeric 'script_id' argument"))?;
+            let sql = args
+                .get("sql")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow!("Missing non-empty 'sql' argument"))?;
+            let sdb = SandboxDb::open_for_script(
+                &limits.sandbox_db_dir,
+                script_id,
+                limits.sandbox_db_max_mb,
+                true,
+            )
+            .await?;
+            let rows = sdb.query(sql, &[], true).await?;
+            let capped: Vec<serde_json::Value> = rows.into_iter().take(50).collect();
+            Ok(serde_json::to_string(&serde_json::json!({
+                "script_id": script_id,
+                "row_count": capped.len(),
+                "rows": capped,
+            }))?)
+        }
+        other => bail!(
+            "Unknown or forbidden tool '{other}'. Only read-only tools are allowed: list_dialogs, list_forum_topics, get_messages, get_message, search_messages, get_script_details, query_script_db."
+        ),
+    }
+}
+
+async fn format_script_inspection_block(
+    db: &Db,
+    s: &ScriptRow,
+    limits: &SandboxLimits,
+) -> String {
+    let scopes_desc = format_all_script_scopes_one_line(db, s).await;
+    let state = summarize_sandbox_state(db, s, limits).await;
+    let pending_fixes = db.list_fix_proposals(20).await.unwrap_or_default();
+    let script_fixes: Vec<String> = pending_fixes
+        .iter()
+        .filter(|f| f.script_id == s.id && f.status == "pending")
+        .map(|f| {
+            format!(
+                "- Pending Fix #F{}: {}",
+                f.id,
+                truncate_chars(&f.fix_summary, 160)
+            )
+        })
+        .collect();
+    let fixes_block = if script_fixes.is_empty() {
+        "None".to_string()
+    } else {
+        script_fixes.join("\n")
+    };
+
+    format!(
+        "=== Script #{id} '{name}' (v{ver}) ===\n\
+        Status: {status} (consecutive_errors={errs}, last_run_at={last_run:?}, next_run_at={next_run:?}, created_at={created})\n\
+        Attached Scopes: {scopes_desc}\n\
+        Trigger: {trig} | cron_expr: {cron:?} | match_regex: {regex:?} | max_writes_per_run: {max_w}\n\
+        Capabilities: {caps}\n\
+        Pending fixes:\n{fixes}\n\
+        Original prompt:\n{prompt}\n\
+        JavaScript code:\n```js\n{code}\n```\n\
+        Runtime state:\n{state}",
+        id = s.id,
+        name = s.name,
+        ver = s.version,
+        status = s.status,
+        errs = s.consecutive_errors,
+        last_run = s.last_run_at,
+        next_run = s.next_run_at,
+        created = s.created_at,
+        scopes_desc = scopes_desc,
+        trig = s.trigger_kind,
+        cron = s.cron_expr,
+        regex = s.match_regex,
+        max_w = s.max_writes_per_run,
+        caps = s.capabilities_json,
+        fixes = fixes_block,
+        prompt = truncate_chars(&s.prompt, 800),
+        code = truncate_chars(&s.code, 5500),
+        state = state,
+    )
+}
+
+async fn format_all_script_scopes_one_line(db: &Db, s: &ScriptRow) -> String {
+    let scopes = db.list_script_scopes(s.id).await.unwrap_or_default();
+    if scopes.is_empty() {
+        return format_scope_one_line(db, s.chat_id, s.thread_id).await;
+    }
+    let mut parts = Vec::with_capacity(scopes.len());
+    for sc in scopes {
+        parts.push(format_scope_one_line(db, sc.chat_id, sc.thread_id).await);
+    }
+    parts.join("; ")
 }
 
 async fn format_scope_one_line(db: &Db, chat_id: i64, thread_id: Option<i64>) -> String {
@@ -2244,6 +2914,256 @@ async fn format_scope_one_line(db: &Db, chat_id: i64, thread_id: Option<i64>) ->
         None => "all topics in chat".to_string(),
     };
     format!("{chat_label} / {topic_label}")
+}
+
+// ── Proposal Group-Message Discovery & Explicit Consent Gate ─────────────
+
+/// Parses pending or approved sample messages stored on a proposal row.
+pub fn parse_proposal_context_samples(proposal: &ProposalRow) -> Vec<ContextSampleMessage> {
+    proposal
+        .pending_context_json
+        .as_deref()
+        .and_then(|j| serde_json::from_str(j).ok())
+        .unwrap_or_default()
+}
+
+/// STRICT CONSENT GATE: returns formatted group sample messages ONLY when the user has
+/// explicitly approved sharing them with the LLM (`context_consent_status == "approved"`).
+pub fn format_approved_group_samples(proposal: &ProposalRow) -> String {
+    if proposal.context_consent_status != "approved" {
+        return String::new();
+    }
+    let samples = parse_proposal_context_samples(proposal);
+    if samples.is_empty() {
+        return String::new();
+    }
+    let mut lines = vec![format!(
+        "\n\nUser-approved sample messages from relevant group(s) ({} messages):",
+        samples.len()
+    )];
+    for s in samples.iter().take(12) {
+        lines.push(format!(
+            "- [{} | chat_id={}, thread_id={}, msg_id={}] {}: {}",
+            s.chat_title,
+            s.chat_id,
+            s.thread_id,
+            s.msg_id,
+            s.sender_name,
+            truncate_chars(&s.text, 360)
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Fetches relevant sample messages from the proposal's target group/topic (and any other
+/// known groups mentioned in the prompt or explicitly requested) **strictly locally in Rust**
+/// using deterministic keyword scoring — NEVER sending them to any LLM. Stores them on the
+/// proposal with `context_consent_status = "awaiting_confirmation"` so the user can review
+/// and explicitly confirm before any LLM sees them.
+pub async fn discover_relevant_group_samples_for_proposal(
+    db: &Db,
+    tg: &Arc<dyn TgGateway>,
+    proposal_id: i64,
+    extra_scopes: Option<Vec<ScriptScope>>,
+    extra_query: Option<&str>,
+) -> Result<(ProposalRow, Vec<ContextSampleMessage>)> {
+    let proposal = db
+        .get_proposal(proposal_id)
+        .await?
+        .with_context(|| format!("Proposal #{proposal_id} not found"))?;
+
+    let history: Vec<PromptTurnRecord> =
+        serde_json::from_str(&proposal.prompt_history_json).unwrap_or_default();
+    let mut combined = history
+        .iter()
+        .filter(|h| h.role == "user")
+        .map(|h| h.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(q) = extra_query.map(str::trim).filter(|s| !s.is_empty()) {
+        combined.push(' ');
+        combined.push_str(q);
+    }
+
+    let known_chats = db.list_chats().await.unwrap_or_default();
+    let title_for = |cid: i64| -> String {
+        known_chats
+            .iter()
+            .find(|c| c.chat_id == cid)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| format!("Chat {cid}"))
+    };
+
+    let mut target_scopes: Vec<ScriptScope> = Vec::new();
+    if let Some(explicit) = extra_scopes.filter(|v| !v.is_empty()) {
+        target_scopes.extend(explicit);
+    } else {
+        target_scopes.push(ScriptScope {
+            chat_id: proposal.chat_id,
+            thread_id: proposal.thread_id,
+        });
+        let low_prompt = combined.to_lowercase();
+        for c in &known_chats {
+            if c.chat_id == proposal.chat_id || c.title.trim().len() < 4 {
+                continue;
+            }
+            if low_prompt.contains(&c.title.trim().to_lowercase())
+                || c.username
+                    .as_deref()
+                    .is_some_and(|u| u.len() >= 3 && low_prompt.contains(&u.to_lowercase()))
+            {
+                target_scopes.push(ScriptScope {
+                    chat_id: c.chat_id,
+                    thread_id: None,
+                });
+                if target_scopes.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
+    let (special_tokens, keywords) = extract_relevance_terms(&combined);
+    let mut candidates: Vec<ContextSampleMessage> = Vec::new();
+    let mut seen_keys = std::collections::HashSet::new();
+
+    for scope in target_scopes.into_iter().take(3) {
+        let msgs = tg
+            .get_messages(
+                &scope,
+                HistoryQuery {
+                    limit: 60,
+                    offset_id: None,
+                    min_id: None,
+                    since_unix: None,
+                },
+            )
+            .await
+            .unwrap_or_default();
+        let chat_title = title_for(scope.chat_id);
+        for m in msgs {
+            let trimmed = m.text.trim();
+            if trimmed.is_empty()
+                || m.is_forwarded
+                || crate::format::is_branded_bot_message(trimmed)
+                || crate::commands::is_known_command(trimmed)
+            {
+                continue;
+            }
+            if !seen_keys.insert((m.chat_id, m.id)) {
+                continue;
+            }
+            let score = score_message_relevance(trimmed, &special_tokens, &keywords);
+            candidates.push(ContextSampleMessage {
+                chat_id: m.chat_id,
+                chat_title: chat_title.clone(),
+                thread_id: m.thread_id,
+                msg_id: m.id,
+                sender_name: m.sender_name,
+                text: truncate_chars(trimmed, 360),
+                date_unix: m.date_unix,
+                score,
+            });
+        }
+    }
+
+    candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.date_unix.cmp(&a.date_unix)));
+
+    let has_matches = candidates.iter().any(|c| c.score > 0);
+    let selected: Vec<ContextSampleMessage> = if has_matches {
+        candidates.into_iter().filter(|c| c.score > 0).take(8).collect()
+    } else {
+        candidates.into_iter().take(5).collect()
+    };
+
+    if selected.is_empty() {
+        return Ok((proposal, Vec::new()));
+    }
+
+    let json = serde_json::to_string(&selected)?;
+    let updated = db
+        .set_proposal_context(proposal_id, Some(&json), "awaiting_confirmation")
+        .await?;
+    Ok((updated, selected))
+}
+
+/// Explicitly confirms user permission to feed the previewed group messages to the LLM.
+pub async fn approve_proposal_context(
+    db: &Db,
+    proposal_id: i64,
+    selected_msg_ids: Option<&[i32]>,
+) -> Result<(ProposalRow, Vec<ContextSampleMessage>)> {
+    let proposal = db
+        .get_proposal(proposal_id)
+        .await?
+        .with_context(|| format!("Proposal #{proposal_id} not found"))?;
+    let mut samples = parse_proposal_context_samples(&proposal);
+    if let Some(ids) = selected_msg_ids {
+        samples.retain(|s| ids.contains(&s.msg_id));
+    }
+    if samples.is_empty() {
+        bail!("No pending group sample messages found to approve on Proposal #{proposal_id}");
+    }
+    let json = serde_json::to_string(&samples)?;
+    let updated = db
+        .set_proposal_context(proposal_id, Some(&json), "approved")
+        .await?;
+    Ok((updated, samples))
+}
+
+/// Declines sharing group messages with the LLM and clears pending samples.
+pub async fn deny_proposal_context(db: &Db, proposal_id: i64) -> Result<ProposalRow> {
+    db.set_proposal_context(proposal_id, None, "denied").await
+}
+
+fn extract_relevance_terms(prompt: &str) -> (Vec<String>, Vec<String>) {
+    const STOP: &[&str] = &[
+        "the", "and", "for", "that", "this", "with", "from", "into", "have", "will", "when",
+        "what", "where", "should", "would", "could", "script", "message", "messages", "group",
+        "chat", "topic", "channel", "bot", "user", "users", "make", "create", "build", "track",
+        "uno", "una", "che", "per", "con", "del", "della", "delle", "degli", "nel", "nella",
+        "sul", "sulla", "come", "crea", "fai", "modo", "messaggi", "messaggio", "gruppo",
+        "canale", "utente", "utenti", "tutti", "tutte", "questo", "questa", "questi", "queste",
+        "usa", "usando", "claude", "anthropic", "opus", "sonnet", "haiku", "modello",
+    ];
+    let mut specials = Vec::new();
+    let mut keywords = Vec::new();
+    for raw in prompt.split_whitespace() {
+        let cleaned = raw
+            .trim_matches(|c: char| !c.is_alphanumeric() && c != '#' && c != '!' && c != '@' && c != '_' && c != '-')
+            .to_lowercase();
+        if cleaned.is_empty() {
+            continue;
+        }
+        if (cleaned.starts_with('#') || cleaned.starts_with('!') || cleaned.starts_with('@'))
+            && cleaned.len() >= 2
+        {
+            if !specials.contains(&cleaned) {
+                specials.push(cleaned);
+            }
+            continue;
+        }
+        if cleaned.len() >= 3 && !STOP.contains(&cleaned.as_str()) && !keywords.contains(&cleaned) {
+            keywords.push(cleaned);
+        }
+    }
+    (specials, keywords)
+}
+
+fn score_message_relevance(text: &str, specials: &[String], keywords: &[String]) -> i32 {
+    let low = text.to_lowercase();
+    let mut score = 0i32;
+    for sp in specials {
+        if low.contains(sp) {
+            score += 5;
+        }
+    }
+    for kw in keywords {
+        if low.contains(kw) {
+            score += 2;
+        }
+    }
+    score
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────
@@ -2848,6 +3768,7 @@ mod tests {
             &db,
             &llm,
             None,
+            None,
             Some(-100500),
             Some(16),
             "Where is this script able to run?",
@@ -2863,5 +3784,284 @@ mod tests {
         assert!(res.trace_id.is_some());
         let traces = db.list_build_traces(Some("script"), Some(s.id), 10).await.unwrap();
         assert!(traces.iter().any(|t| t.stage == "ask"));
+    }
+
+    #[tokio::test]
+    async fn ask_readonly_tool_loop_queries_telegram_dialogs_and_messages() {
+        let server = MockServer::start().await;
+
+        // Round 1: LLM calls live read-only `list_dialogs`
+        let step1 = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::json!({
+                        "reasoning": "Need to find the exact chat_id for Daily News via live Telegram dialogs.",
+                        "tool_call": { "name": "list_dialogs", "args": { "filter": "Daily News", "refresh": true } }
+                    }).to_string()
+                }
+            }],
+            "usage": { "prompt_tokens": 50, "completion_tokens": 25, "total_tokens": 75 }
+        });
+
+        // Round 2: LLM reads recent messages from that channel
+        let step2 = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::json!({
+                        "reasoning": "Found chat_id -10099887766; now reading latest message.",
+                        "tool_call": { "name": "get_messages", "args": { "chat_id": -10099887766i64, "limit": 5 } }
+                    }).to_string()
+                }
+            }],
+            "usage": { "prompt_tokens": 70, "completion_tokens": 25, "total_tokens": 95 }
+        });
+
+        // Round 3: Final natural-language answer
+        let step3 = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "content": serde_json::json!({
+                        "reasoning": "Retrieved chat_id and latest headline.",
+                        "answer": "Daily News has chat_id -10099887766 and its latest message is 'Breaking: Rust 2.0 released'."
+                    }).to_string()
+                }
+            }],
+            "usage": { "prompt_tokens": 90, "completion_tokens": 30, "total_tokens": 120 }
+        });
+
+        for payload in [step1, step2, step3] {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(payload))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let tg = Arc::new(crate::tg::MockTgGateway::new());
+        {
+            let mut st = tg.state.lock().await;
+            st.chats.push(crate::tg::TgChat {
+                chat_id: -10099887766,
+                access_hash: None,
+                chat_type: "channel".into(),
+                title: "Daily News".into(),
+                username: Some("daily_news".into()),
+                is_forum: false,
+            });
+            st.messages.push(TgMessage {
+                id: 88,
+                chat_id: -10099887766,
+                thread_id: 0,
+                sender_id: None,
+                sender_name: "Daily News".into(),
+                sender_username: Some("daily_news".into()),
+                sender_is_bot: false,
+                text: "Breaking: Rust 2.0 released".into(),
+                date_unix: Utc::now().timestamp(),
+                outgoing: false,
+                is_forwarded: false,
+                reply_to_msg_id: None,
+                reactions: vec![],
+            });
+        }
+
+        let llm = LlmClient::new(
+            "openai",
+            "gpt-4o-mini".into(),
+            "sk-test".into(),
+            Some(server.uri()),
+            false,
+        )
+        .unwrap();
+
+        let res = ask_about_scripts(
+            &db,
+            &llm,
+            Some(tg.clone()),
+            None,
+            None,
+            None,
+            "What channel id is Daily News and what is its latest post?",
+            None,
+            &test_limits(),
+        )
+        .await
+        .unwrap();
+
+        assert!(res.focused_script_ids.is_empty());
+        assert_eq!(res.tool_calls.len(), 2);
+        assert_eq!(res.tool_calls[0].tool, "list_dialogs");
+        assert_eq!(res.tool_calls[1].tool, "get_messages");
+        assert!(res.answer.contains("-10099887766"));
+        assert!(res.answer.contains("Rust 2.0"));
+        assert!(
+            tg.state.lock().await.sent_actions.is_empty(),
+            ".ask must remain strictly read-only"
+        );
+        let traces = db.list_build_traces(None, None, 10).await.unwrap();
+        assert!(traces.iter().any(|t| t.stage == "ask_tool"));
+        assert!(traces.iter().any(|t| t.stage == "ask"));
+    }
+
+    #[tokio::test]
+    async fn import_script_to_scope_supports_clone_and_shared_sandbox_modes() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let src = db
+            .create_script(&NewScript {
+                name: "score-tracker".into(),
+                description: "Tracks game scores".into(),
+                prompt: "Track scores".into(),
+                code: "async function onMessage(ctx) { await tg.react(ctx.message.id, '🏆'); }".into(),
+                chat_id: -100111,
+                thread_id: Some(16),
+                trigger_kind: "on_message".into(),
+                cron_expr: None,
+                match_regex: Some("(?i)#score".into()),
+                capabilities: vec!["react".into(), "db_storage".into()],
+                max_writes_per_run: 3,
+            })
+            .await
+            .unwrap();
+        let _ = db.approve_script(src.id, None).await.unwrap();
+
+        // 1. Shared mode attaches the second channel to the SAME script & sandbox
+        let shared = import_script_to_scope(
+            &db,
+            src.id,
+            -100333,
+            Some(9),
+            ImportMode::Shared,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(shared.mode, ImportMode::Shared);
+        assert_eq!(shared.script.id, src.id);
+        assert_eq!(shared.scopes.len(), 2);
+        let active_in_ch2 = db.list_active_scripts_for_scope(-100333, 9).await.unwrap();
+        assert_eq!(active_in_ch2.len(), 1);
+        assert_eq!(active_in_ch2[0].id, src.id);
+
+        // Detaching the second scope leaves origin intact
+        assert!(db
+            .remove_script_scope_by_target(src.id, -100333, Some(9))
+            .await
+            .unwrap());
+        assert!(db.list_active_scripts_for_scope(-100333, 9).await.unwrap().is_empty());
+        assert_eq!(db.list_active_scripts_for_scope(-100111, 16).await.unwrap().len(), 1);
+
+        // 2. Clone mode creates an independent draft instance with fresh sandbox
+        let cloned = import_script_to_scope(
+            &db,
+            src.id,
+            -100222,
+            Some(42),
+            ImportMode::Clone,
+            Some("score-tracker-ch2"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(cloned.mode, ImportMode::Clone);
+        assert_ne!(cloned.script.id, src.id);
+        assert_eq!(cloned.script.name, "score-tracker-ch2");
+        assert_eq!(cloned.script.status, "draft");
+        assert_eq!(cloned.script.version, 1);
+        assert_eq!(cloned.script.chat_id, -100222);
+        assert_eq!(cloned.script.thread_id, Some(42));
+        assert_eq!(cloned.scopes.len(), 1);
+
+        let revs = db.list_script_revisions(cloned.script.id).await.unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].change_source, "import");
+        assert!(revs[0].change_summary.contains(&format!("#{}", src.id)));
+    }
+
+    #[tokio::test]
+    async fn proposal_group_context_requires_explicit_confirmation_before_llm() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        db.upsert_chat(-100555, None, "supergroup", "Games Group", None, true)
+            .await
+            .unwrap();
+        let tg = Arc::new(crate::tg::MockTgGateway::new());
+        {
+            let mut st = tg.state.lock().await;
+            st.messages.push(TgMessage {
+                id: 501,
+                chat_id: -100555,
+                thread_id: 16,
+                sender_id: Some(10),
+                sender_name: "Lorenzo".into(),
+                sender_username: Some("lor".into()),
+                sender_is_bot: false,
+                text: "#Countryle 1767\nGuessed in 5 tries.\n🟩🟩🟩🟩🟩".into(),
+                date_unix: Utc::now().timestamp() - 60,
+                outgoing: false,
+                is_forwarded: false,
+                reply_to_msg_id: None,
+                reactions: vec![],
+            });
+            st.messages.push(TgMessage {
+                id: 502,
+                chat_id: -100555,
+                thread_id: 16,
+                sender_id: Some(11),
+                sender_name: "Anna".into(),
+                sender_username: None,
+                sender_is_bot: false,
+                text: "Forwarded secret should be skipped".into(),
+                date_unix: Utc::now().timestamp() - 30,
+                outgoing: false,
+                is_forwarded: true,
+                reply_to_msg_id: None,
+                reactions: vec![],
+            });
+        }
+
+        let proposal = db
+            .create_proposal(&NewProposal {
+                chat_id: -100555,
+                thread_id: Some(16),
+                reply_to_msg_id: None,
+                reply_context_json: None,
+                prompt_history_json: serde_json::to_string(&vec![PromptTurnRecord {
+                    role: "user".into(),
+                    text: "Track #Countryle scores in this topic".into(),
+                }])
+                .unwrap(),
+                proposal_markdown: "Track Countryle".into(),
+                proposed_spec_json: Some("{}".into()),
+            })
+            .await
+            .unwrap();
+
+        let tg_dyn: Arc<dyn TgGateway> = tg.clone();
+        let (pending, samples) =
+            discover_relevant_group_samples_for_proposal(&db, &tg_dyn, proposal.id, None, None)
+                .await
+                .unwrap();
+
+        assert_eq!(pending.context_consent_status, "awaiting_confirmation");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].msg_id, 501);
+        // STRICT CONSENT GATE: nothing is fed to LLM before explicit confirmation!
+        assert!(
+            format_approved_group_samples(&pending).is_empty(),
+            "unapproved group messages must NEVER be included in LLM prompt"
+        );
+
+        // After explicit confirmation, approved samples are exposed
+        let (approved, _) = approve_proposal_context(&db, proposal.id, Some(&[501]))
+            .await
+            .unwrap();
+        assert_eq!(approved.context_consent_status, "approved");
+        let llm_block = format_approved_group_samples(&approved);
+        assert!(llm_block.contains("#Countryle 1767"));
+
+        // Denying clears samples and revokes consent
+        let denied = deny_proposal_context(&db, proposal.id).await.unwrap();
+        assert_eq!(denied.context_consent_status, "denied");
+        assert!(format_approved_group_samples(&denied).is_empty());
     }
 }

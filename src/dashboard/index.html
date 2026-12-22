@@ -2,17 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
 <title>tgfucina — MTProto Scripting Studio</title>
 <style>
   :root {
-    --bg: #0c0e13;
-    --panel: #141821;
-    --panel-2: #1b2130;
-    --border: #262f42;
-    --text: #e6ebf5;
-    --muted: #8b96ad;
+    --bg: #0b0e14;
+    --panel: #131823;
+    --panel-2: #1a2130;
+    --panel-hover: #212a3d;
+    --border: #263147;
+    --border-strong: #384766;
+    --text: #e8edf7;
+    --muted: #8f9bb3;
     --accent: #f59e0b;
+    --accent-hover: #fbbf24;
     --accent-dim: rgba(245, 158, 11, 0.14);
     --ok: #22c55e;
     --ok-dim: rgba(34, 197, 94, 0.14);
@@ -20,162 +23,580 @@
     --err-dim: rgba(239, 68, 68, 0.14);
     --info: #38bdf8;
     --info-dim: rgba(56, 189, 248, 0.14);
+    --purple: #a78bfa;
+    --purple-dim: rgba(167, 139, 250, 0.14);
+    --radius: 10px;
+    --radius-sm: 7px;
     --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
   }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; background: var(--bg); color: var(--text);
-    font-family: var(--sans); font-size: 14px; line-height: 1.5;
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100dvh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 14px;
+    line-height: 1.5;
+    overflow-x: hidden;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  /* ── Header & Responsive Navigation ── */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: rgba(19, 24, 35, 0.94);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--border);
   }
   header {
-    display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-    gap: 12px; padding: 14px 20px; border-bottom: 1px solid var(--border);
-    background: var(--panel); position: sticky; top: 0; z-index: 10;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    padding: 12px clamp(12px, 2.2vw, 24px);
+    max-width: 1640px;
+    margin: 0 auto;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .brand h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
-  .pill {
-    display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
-    border-radius: 999px; font-size: 12px; font-weight: 600;
-    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted);
+  .brand {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    min-width: 0;
   }
-  .pill.ok { background: var(--ok-dim); color: var(--ok); border-color: rgba(34,197,94,.3); }
-  .pill.warn { background: var(--accent-dim); color: var(--accent); border-color: rgba(245,158,11,.35); }
-  .pill.err { background: var(--err-dim); color: var(--err); border-color: rgba(239,68,68,.35); }
-  .pill.info { background: var(--info-dim); color: var(--info); border-color: rgba(56,189,248,.35); }
-  nav {
-    display: flex; gap: 6px; padding: 10px 20px; background: var(--panel);
-    border-bottom: 1px solid var(--border); flex-wrap: wrap;
+  .brand-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
   }
+  .brand h1 {
+    margin: 0;
+    font-size: clamp(16px, 2vw, 19px);
+    letter-spacing: 0.2px;
+    white-space: nowrap;
+  }
+  .header-meta {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  nav.tab-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 clamp(12px, 2.2vw, 24px) 10px;
+    max-width: 1640px;
+    margin: 0 auto;
+    overflow-x: auto;
+    flex-wrap: nowrap;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+  }
+  nav.tab-bar::-webkit-scrollbar { display: none; }
+
   .tab-btn {
-    background: transparent; color: var(--muted); border: 1px solid transparent;
-    padding: 7px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    padding: 7px 13px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 13px;
+    white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
   }
-  .tab-btn.active { background: var(--panel-2); color: var(--text); border-color: var(--border); }
+  .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+  .tab-btn.active {
+    background: var(--panel-2);
+    color: var(--text);
+    border-color: var(--border-strong);
+  }
   .tab-btn .cnt {
-    margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 11px;
-    background: var(--accent-dim); color: var(--accent);
+    padding: 1px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: var(--accent-dim);
+    color: var(--accent);
   }
-  main { max-width: 1260px; margin: 0 auto; padding: 18px 20px 60px; }
+  .tab-btn .cnt.zero { background: rgba(143, 155, 179, 0.12); color: var(--muted); }
+
+  /* ── Pills & Badges ── */
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 600;
+    background: var(--panel-2);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .pill.ok { background: var(--ok-dim); color: var(--ok); border-color: rgba(34, 197, 94, 0.35); }
+  .pill.warn { background: var(--accent-dim); color: var(--accent); border-color: rgba(245, 158, 11, 0.35); }
+  .pill.err { background: var(--err-dim); color: var(--err); border-color: rgba(239, 68, 68, 0.35); }
+  .pill.info { background: var(--info-dim); color: var(--info); border-color: rgba(56, 189, 248, 0.35); }
+  .pill.purple { background: var(--purple-dim); color: var(--purple); border-color: rgba(167, 139, 250, 0.35); }
+
+  /* ── Main Layout & Responsive Grids ── */
+  main {
+    width: 100%;
+    max-width: 1640px;
+    margin: 0 auto;
+    padding: clamp(12px, 2vw, 22px) clamp(12px, 2.2vw, 24px) 64px;
+  }
   .tab-pane { display: none; }
   .tab-pane.active { display: block; }
-  .grid-2 { display: grid; grid-template-columns: 360px 1fr; gap: 16px; align-items: start; }
-  @media (max-width: 900px) { .grid-2 { grid-template-columns: 1fr; } }
+
+  .grid-2 {
+    display: grid;
+    grid-template-columns: minmax(300px, 380px) minmax(0, 1fr);
+    gap: clamp(12px, 1.6vw, 20px);
+    align-items: start;
+  }
+  .grid-2 > *, .grid-auto > * { min-width: 0; }
+
+  .grid-auto {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+    gap: 10px;
+  }
+
   .card {
-    background: var(--panel); border: 1px solid var(--border);
-    border-radius: 10px; padding: 16px; margin-bottom: 14px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: clamp(12px, 1.6vw, 18px);
+    margin-bottom: 14px;
+    min-width: 0;
   }
-  .card h2, .card h3 { margin: 0 0 10px; font-size: 15px; }
-  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; font-weight: 600; }
+  .card.sub {
+    background: var(--panel-2);
+    margin-bottom: 10px;
+  }
+  .card.inset {
+    background: var(--bg);
+    padding: 11px 13px;
+    margin-bottom: 8px;
+  }
+  .card h2, .card h3 {
+    margin: 0 0 10px;
+    font-size: 15px;
+    line-height: 1.3;
+  }
+
+  /* ── Form Controls ── */
+  label {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--muted);
+    margin: 12px 0 5px;
+    font-weight: 600;
+  }
   input, select, textarea {
-    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
-    border-radius: 7px; padding: 8px 10px; font-family: inherit; font-size: 13px;
+    width: 100%;
+    min-width: 0;
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+    font-family: inherit;
+    font-size: 13.5px;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
-  textarea.code { font-family: var(--mono); font-size: 12px; min-height: 220px; line-height: 1.45; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input:focus, select:focus, textarea:focus {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--accent-dim);
+  }
+  textarea { resize: vertical; }
+  textarea.code {
+    font-family: var(--mono);
+    font-size: 12.5px;
+    min-height: clamp(200px, 34vh, 460px);
+    line-height: 1.48;
+  }
+
+  .row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    min-width: 0;
+  }
+  .row.between { justify-content: space-between; }
+  .row.stretch > input, .row.stretch > select { flex: 1 1 200px; }
+
   button {
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    padding: 7px 12px; border-radius: 7px; cursor: pointer; font-weight: 600; font-size: 12.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 8px 13px;
+    min-height: 36px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 12.5px;
+    white-space: nowrap;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
   }
-  button:hover { border-color: #3f4d6b; }
+  button:hover:not(:disabled) { border-color: var(--border-strong); background: var(--panel-hover); }
+  button:active:not(:disabled) { transform: translateY(1px); }
+  button.sm { padding: 4px 9px; min-height: 28px; font-size: 11.5px; }
   button.primary { background: var(--accent); color: #111; border-color: var(--accent); }
-  button.ok { background: var(--ok-dim); color: var(--ok); border-color: rgba(34,197,94,.4); }
-  button.danger { background: var(--err-dim); color: var(--err); border-color: rgba(239,68,68,.4); }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.ok { background: var(--ok-dim); color: var(--ok); border-color: rgba(34, 197, 94, 0.4); }
+  button.ok:hover:not(:disabled) { background: rgba(34, 197, 94, 0.22); }
+  button.info { background: var(--info-dim); color: var(--info); border-color: rgba(56, 189, 248, 0.4); }
+  button.info:hover:not(:disabled) { background: rgba(56, 189, 248, 0.22); }
+  button.danger { background: var(--err-dim); color: var(--err); border-color: rgba(239, 68, 68, 0.4); }
+  button.danger:hover:not(:disabled) { background: rgba(239, 68, 68, 0.22); }
+  button:disabled { opacity: 0.52; cursor: not-allowed; }
+
+  /* ── Lists, Code, Tables, Accordions ── */
   .list-item {
-    padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
-    background: var(--bg); margin-bottom: 8px; cursor: pointer;
+    padding: 11px 13px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    margin-bottom: 8px;
+    cursor: pointer;
+    transition: border-color 0.15s ease, background 0.15s ease;
   }
-  .list-item.selected { border-color: var(--accent); background: #141720; }
+  .list-item:hover { border-color: var(--border-strong); }
+  .list-item.selected { border-color: var(--accent); background: #141925; }
+
   .muted { color: var(--muted); font-size: 12px; }
+  code {
+    font-family: var(--mono);
+    font-size: 12px;
+    background: rgba(255, 255, 255, 0.05);
+    padding: 1px 5px;
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+  }
   pre {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 7px;
-    padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 12px; margin: 8px 0;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 10px 12px;
+    overflow-x: auto;
+    max-width: 100%;
+    font-family: var(--mono);
+    font-size: 12px;
+    margin: 8px 0;
+    line-height: 1.45;
   }
+  pre.wrap { white-space: pre-wrap; overflow-wrap: anywhere; }
+
   details {
-    border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px;
-    background: var(--bg); margin-top: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 9px 11px;
+    background: var(--bg);
+    margin-top: 8px;
+    min-width: 0;
   }
-  details summary { cursor: pointer; font-weight: 600; font-size: 12.5px; color: var(--info); }
+  details summary {
+    cursor: pointer;
+    font-weight: 600;
+    font-size: 12.5px;
+    color: var(--info);
+    list-style-position: inside;
+  }
+
+  /* ── Banners & Floating Toast ── */
   .banner {
-    padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 13px;
-    border: 1px solid var(--border); background: var(--panel-2);
+    padding: 11px 14px;
+    border-radius: 8px;
+    margin-bottom: 12px;
+    font-size: 13px;
+    border: 1px solid var(--border);
+    background: var(--panel-2);
+    overflow-wrap: anywhere;
   }
-  .banner.err { background: var(--err-dim); border-color: rgba(239,68,68,.4); color: #fecaca; }
-  .banner.ok { background: var(--ok-dim); border-color: rgba(34,197,94,.4); color: #bbf7d0; }
-  .banner.warn { background: var(--accent-dim); border-color: rgba(245,158,11,.4); color: #fde68a; }
-  table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 8px; }
+  .banner.err { background: var(--err-dim); border-color: rgba(239, 68, 68, 0.45); color: #fecaca; }
+  .banner.ok { background: var(--ok-dim); border-color: rgba(34, 197, 94, 0.45); color: #bbf7d0; }
+  .banner.warn { background: var(--accent-dim); border-color: rgba(245, 158, 11, 0.45); color: #fde68a; }
+  .banner.info { background: var(--info-dim); border-color: rgba(56, 189, 248, 0.45); color: #bae6fd; }
+
+  #toast {
+    position: fixed;
+    right: 18px;
+    bottom: 18px;
+    z-index: 60;
+    max-width: min(440px, calc(100vw - 24px));
+    margin: 0;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  }
+
+  /* ── Tables ── */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    margin-top: 8px;
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
   th, td {
-    text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border);
-    font-family: var(--mono); max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    text-align: left;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border);
+    font-family: var(--mono);
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
-  th { color: var(--muted); font-family: var(--sans); }
+  th {
+    color: var(--muted);
+    font-family: var(--sans);
+    background: var(--panel-2);
+    position: sticky;
+    top: 0;
+  }
+  tr:last-child td { border-bottom: none; }
+
+  /* ── Capabilities, Proposals, Checks, Rules, Q&A ── */
   .caps-grid { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
   .cap-chip {
-    display: inline-flex; align-items: center; gap: 5px; font-size: 12px;
-    padding: 4px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    padding: 5px 9px;
+    margin: 0;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text);
+    cursor: pointer;
   }
   .cap-chip input { width: auto; margin: 0; }
+
   .proposal-body {
-    background: var(--bg); border: 1px solid var(--border); border-radius: 8px;
-    padding: 12px; margin: 10px 0; white-space: pre-line; font-size: 13px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px;
+    margin: 10px 0;
+    white-space: pre-line;
+    font-size: 13px;
+    overflow-wrap: anywhere;
   }
   .check-row {
-    display: flex; justify-content: space-between; align-items: center;
-    padding: 6px 8px; border-bottom: 1px solid var(--border); font-size: 12.5px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 8px 12px;
+    flex-wrap: wrap;
+    padding: 7px 6px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .check-row:last-child { border-bottom: none; }
+
+  .rules-box {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 12px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+
+  /* ── Ask / Questioning Mode Chat ── */
+  .ask-thread {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-height: clamp(320px, 56vh, 640px);
+    overflow-y: auto;
+    padding-right: 4px;
+  }
+  .ask-item {
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg);
+    padding: 12px 14px;
+  }
+  .ask-q {
+    font-weight: 600;
+    color: var(--accent);
+    margin-bottom: 8px;
+    overflow-wrap: anywhere;
+  }
+  .ask-a {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    font-size: 13.5px;
+    line-height: 1.55;
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+  .quick-chip {
+    background: var(--bg);
+    color: var(--muted);
+    border: 1px dashed var(--border-strong);
+    padding: 5px 10px;
+    min-height: 30px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 500;
+  }
+  .quick-chip:hover { color: var(--text); border-style: solid; border-color: var(--accent); }
+
+  .filter-bar {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+  }
+  .filter-btn {
+    padding: 4px 10px;
+    min-height: 28px;
+    font-size: 12px;
+    border-radius: 999px;
+    background: var(--bg);
+    color: var(--muted);
+  }
+  .filter-btn.active {
+    background: var(--info-dim);
+    color: var(--info);
+    border-color: rgba(56, 189, 248, 0.45);
+  }
+
+  .section-box {
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--panel-2);
+    padding: 12px;
+    margin-top: 12px;
+  }
+  .section-box h3 {
+    margin: 0 0 8px;
+    font-size: 13.5px;
+  }
+
+  /* ── Responsive Breakpoints ── */
+  @media (min-width: 1440px) {
+    .grid-2 { grid-template-columns: minmax(340px, 420px) minmax(0, 1fr); }
+  }
+
+  @media (max-width: 960px) {
+    .grid-2 { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  @media (max-width: 640px) {
+    header { padding: 10px 12px; }
+    .header-meta { width: 100%; justify-content: space-between; }
+    nav.tab-bar { padding: 0 12px 8px; }
+    input, select, textarea { font-size: 16px; }
+    .row.mobile-stack { flex-direction: column; align-items: stretch; }
+    .row.mobile-stack > button,
+    .row.mobile-stack > input,
+    .row.mobile-stack > select { width: 100%; }
+    #toast {
+      left: 12px;
+      right: 12px;
+      bottom: 12px;
+      max-width: none;
+    }
   }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span style="font-size:20px">⚒️</span>
-    <h1>tgfucina</h1>
-    <span class="pill" id="authPill">Checking auth…</span>
-    <span class="pill info" id="llmPill">LLM…</span>
-  </div>
-  <div class="row">
-    <span class="pill" id="statsPill">Loading…</span>
-    <button onclick="refreshAll()">↻ Refresh</button>
-  </div>
-</header>
+<div class="topbar">
+  <header>
+    <div class="brand">
+      <div class="brand-title">
+        <span style="font-size:20px" aria-hidden="true">⚒️</span>
+        <h1>tgfucina</h1>
+      </div>
+      <span class="pill" id="authPill">Checking auth…</span>
+      <span class="pill info" id="llmPill">LLM…</span>
+      <span class="pill purple" id="anthPill" style="display:none">⚡ Anthropic</span>
+    </div>
+    <div class="header-meta">
+      <span class="pill" id="statsPill">Loading…</span>
+      <button class="sm" onclick="refreshAll()">↻ Refresh</button>
+    </div>
+  </header>
 
-<nav>
-  <button class="tab-btn active" data-tab="workshop" onclick="switchTab('workshop')">
-    📋 Workshop (Propose → Test) <span class="cnt" id="cntProposals">0</span>
-  </button>
-  <button class="tab-btn" data-tab="scripts" onclick="switchTab('scripts')">
-    📜 Scripts &amp; Versions <span class="cnt" id="cntScripts">0</span>
-  </button>
-  <button class="tab-btn" data-tab="fixes" onclick="switchTab('fixes')">
-    🛠️ Fix Inbox <span class="cnt" id="cntFixes">0</span>
-  </button>
-  <button class="tab-btn" data-tab="traces" onclick="switchTab('traces')">
-    🧠 Build Logs &amp; CoT <span class="cnt" id="cntTraces">0</span>
-  </button>
-  <button class="tab-btn" data-tab="db" onclick="switchTab('db')">
-    🗄️ Sandbox DB &amp; Logs
-  </button>
-</nav>
+  <nav class="tab-bar" role="tablist" aria-label="Dashboard sections">
+    <button class="tab-btn active" data-tab="workshop" onclick="switchTab('workshop')">
+      📋 Workshop <span class="cnt zero" id="cntProposals">0</span>
+    </button>
+    <button class="tab-btn" data-tab="scripts" onclick="switchTab('scripts')">
+      📜 Scripts &amp; Self-Check <span class="cnt zero" id="cntScripts">0</span>
+    </button>
+    <button class="tab-btn" data-tab="ask" onclick="switchTab('ask')">
+      💬 Ask
+    </button>
+    <button class="tab-btn" data-tab="fixes" onclick="switchTab('fixes')">
+      🛠️ Fix Inbox <span class="cnt zero" id="cntFixes">0</span>
+    </button>
+    <button class="tab-btn" data-tab="traces" onclick="switchTab('traces')">
+      🧠 Build Logs &amp; CoT <span class="cnt zero" id="cntTraces">0</span>
+    </button>
+    <button class="tab-btn" data-tab="db" onclick="switchTab('db')">
+      🗄️ Sandbox DB, KV &amp; Errors
+    </button>
+  </nav>
+</div>
 
 <main>
-  <div id="toast" style="display:none"></div>
+  <div id="toast" style="display:none" role="status" aria-live="polite"></div>
 
   <!-- Headless MTProto Auth Card (shown when not yet authorized) -->
   <div id="authCard" class="card" style="display:none">
     <h2>🔐 Telegram MTProto Login</h2>
     <p class="muted">Authorize your Telegram account headlessly over Tailscale. Session is saved atomically with mode <code>0600</code>.</p>
-    <div id="authStepPhone" class="row">
-      <input id="phoneInput" placeholder="+39 333 1234567" style="max-width:260px" />
+    <div id="authStepPhone" class="row mobile-stack">
+      <input id="phoneInput" placeholder="+39 333 1234567" style="max-width:280px" />
       <button class="primary" onclick="submitPhone()">Send Code</button>
     </div>
-    <div id="authStepCode" class="row" style="display:none;margin-top:8px">
-      <input id="codeInput" placeholder="Telegram login code" style="max-width:200px" />
+    <div id="authStepCode" class="row mobile-stack" style="display:none;margin-top:8px">
+      <input id="codeInput" placeholder="Telegram login code" style="max-width:220px" />
       <button class="primary" onclick="submitCode()">Verify Code</button>
     </div>
-    <div id="authStepPass" class="row" style="display:none;margin-top:8px">
-      <input id="passInput" type="password" placeholder="2FA Cloud Password" style="max-width:260px" />
+    <div id="authStepPass" class="row mobile-stack" style="display:none;margin-top:8px">
+      <input id="passInput" type="password" placeholder="2FA Cloud Password" style="max-width:280px" />
       <button class="primary" onclick="submitPassword()">Submit 2FA</button>
       <span class="muted" id="passHint"></span>
     </div>
@@ -185,32 +606,57 @@
   <section id="tab-workshop" class="tab-pane active">
     <div class="grid-2">
       <div class="card">
-        <h2>1. Describe What You Want</h2>
-        <p class="muted">First, the LLM writes a plain-language proposal (no code yet). You can <b>Confirm</b>, <b>Steer</b>, or <b>Deny</b>. On confirm, the self-testing harness builds, runs synthetic + dry-run tests, and self-repairs automatically.</p>
-        <label>Target Chat <button style="padding:2px 7px;margin-left:6px" onclick="refreshChats()">Sync Dialogs</button></label>
+        <h2>1. Propose a New Script</h2>
+        <p class="muted">First, the LLM writes a plain-language plan (no code yet). You can <b>Confirm</b>, <b>Steer</b>, or <b>Deny</b>. On confirm, the self-testing harness builds, runs synthetic + live dry-run tests, and self-repairs automatically.</p>
+
+        <label>
+          <span>Target Chat</span>
+          <button class="sm" onclick="refreshChats()">↻ Sync Dialogs</button>
+        </label>
         <select id="propChat" onchange="loadTopicsFor('propChat','propTopic')"></select>
+
         <label>Target Forum Topic (optional)</label>
         <select id="propTopic"><option value="">Entire chat (all topics)</option></select>
+
         <label>Reference Message ID (optional reply context)</label>
-        <input id="propReplyId" type="number" placeholder="e.g. 12345" />
+        <input id="propReplyId" type="number" placeholder="e.g. 6373" />
+
         <label>What should this script do?</label>
-        <textarea id="propPrompt" rows="4" placeholder="e.g. Track daily ideas posted in this topic in its own SQLite DB and summarize top contributors every Friday at 18:00 UTC."></textarea>
-        <div class="row" style="margin-top:10px">
+        <textarea id="propPrompt" rows="4" placeholder="e.g. Track puzzle scores posted in this topic in its own SQLite DB, react with 🏆, and expose a !scores leaderboard. (Tip: write 'usa claude' to route to Anthropic)"></textarea>
+
+        <div id="propLlmWrap" style="display:none">
+          <label>Model Selection (default: Open Model)</label>
+          <select id="propLlmOverride">
+            <option value="">Default (Open Model)</option>
+            <option value="opus">Anthropic — Opus (Latest)</option>
+            <option value="sonnet">Anthropic — Sonnet</option>
+            <option value="haiku">Anthropic — Haiku</option>
+          </select>
+        </div>
+
+        <div class="row mobile-stack" style="margin-top:12px">
           <button class="primary" id="btnPropose" onclick="createProposal()">📋 Create Proposal</button>
         </div>
-        <p class="muted" style="margin-top:10px">
-          Safety invariants enforced by Rust: <b>no message deletion</b>, reactions are strictly <b>🤖</b>, every outgoing message is stamped <code>⚒️ tgfucina</code>, and scripts can only edit their own messages.
-        </p>
+
+        <div class="rules-box" aria-label="Host runtime invariants">
+          <span class="pill info">🔒 Chat/topic scope-locked</span>
+          <span class="pill ok">⏭️ Non-retroactive by default</span>
+          <span class="pill warn">🚫 Ignores forwarded msgs</span>
+          <span class="pill">⚒️ Stamped replies</span>
+          <span class="pill">😀 Any reaction emoji</span>
+          <span class="pill err">🛡️ No deleteMessage</span>
+        </div>
       </div>
 
       <div>
         <div class="card">
-          <div class="row" style="justify-content:space-between;margin-bottom:6px">
+          <div class="row between" style="margin-bottom:8px">
             <h2 style="margin:0">🧠 Live Build Logs &amp; LLM CoT</h2>
             <span class="pill" id="liveTraceBadge">Idle</span>
           </div>
-          <div id="liveTracesBox"><p class="muted">When proposing, steering, or building a script, live LLM reasoning (CoT) and harness test logs stream here automatically.</p></div>
+          <div id="liveTracesBox"><p class="muted">Live LLM Chain-of-Thought (CoT) and sandbox harness test logs appear here automatically during proposals, builds, fixes, checks, and Q&amp;A.</p></div>
         </div>
+
         <div class="card">
           <h2>2. Proposals &amp; Harness Results</h2>
           <div id="harnessResultBox" style="display:none"></div>
@@ -220,72 +666,132 @@
     </div>
   </section>
 
-  <!-- TAB 2: SCRIPTS & VERSIONS -->
+  <!-- TAB 2: SCRIPTS, VERSIONS & SELF-CHECK -->
   <section id="tab-scripts" class="tab-pane">
     <div class="grid-2">
       <div class="card">
-        <h2>Scripts</h2>
+        <div class="row between" style="margin-bottom:8px">
+          <h2 style="margin:0">Scripts</h2>
+          <input id="scriptFilter" placeholder="Filter…" style="max-width:160px;padding:5px 9px;font-size:12px" oninput="renderScriptsList()" />
+        </div>
         <div id="scriptsList"><p class="muted">No scripts yet.</p></div>
       </div>
+
       <div class="card" id="scriptDetail">
-        <p class="muted">Select a script to inspect code, version history, runs, or approve/test it.</p>
+        <p class="muted">Select a script to inspect code, scope lock, version history, runs, or run an isolated <b>.check</b> self-verification against any Telegram message.</p>
       </div>
     </div>
   </section>
 
-  <!-- TAB 3: FIX INBOX -->
-  <section id="tab-fixes" class="tab-pane">
-    <div class="card">
-      <h2>🛠️ Runtime Error Diagnosis &amp; Proposed Fixes</h2>
-      <p class="muted">When a script exits with an error, <code>tgfucina</code> prints a concise expandable error in the group and asks the LLM to diagnose and propose a fix. Accepting a fix runs the self-test harness and saves a new version (<code>vN+1</code>).</p>
-      <div id="fixesList"><p class="muted">No runtime fix proposals yet.</p></div>
+  <!-- TAB 3: ASK (QUESTIONING MODE) -->
+  <section id="tab-ask" class="tab-pane">
+    <div class="grid-2">
+      <div class="card">
+        <h2>💬 Ask About Scripts, Chats &amp; Channels</h2>
+        <p class="muted">Strictly <b>read-only</b> Q&amp;A (same as Telegram <code>.ask</code> / <code>.q</code>) powered by the <b>open model</b> with <b>live read-only Telegram API tools</b> (dialogs, forum topics, recent/searched messages, SandboxDB SQL). Works <b>with or without</b> a target script.</p>
+
+        <label>Target Script (optional — leave empty for general / channel ID / live chat questions)</label>
+        <select id="askScriptSelect"></select>
+
+        <label>Your Question</label>
+        <textarea id="askQuestion" rows="4" placeholder="e.g. What channel ID is Sardinia Len Sports and Spam? Or: Read the last 5 messages in chat -1005705131656 topic 16."></textarea>
+
+        <div class="row mobile-stack" style="margin-top:10px">
+          <button class="primary" id="btnAsk" onclick="submitAsk()">💬 Ask Question</button>
+          <button onclick="clearAskThread()">Clear Thread</button>
+        </div>
+
+        <label style="margin-top:14px">Quick Questions</label>
+        <div class="chip-row">
+          <button class="quick-chip" onclick="useQuickAsk('List my Telegram chats and channels with their exact chat IDs.')">List chat &amp; channel IDs</button>
+          <button class="quick-chip" onclick="useQuickAsk('Where is this script able to run?')">Where can this script run?</button>
+          <button class="quick-chip" onclick="useQuickAsk('Which scripts are currently active vs draft?')">Active vs draft scripts?</button>
+          <button class="quick-chip" onclick="useQuickAsk('What SQLite tables or KV keys does this script use?')">Tables &amp; DB schema?</button>
+          <button class="quick-chip" onclick="useQuickAsk('What messages or commands trigger this script?')">What triggers this script?</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row between" style="margin-bottom:10px">
+          <h2 style="margin:0">Answers</h2>
+          <span class="pill info">Open Model · Live Read-Only TG API</span>
+        </div>
+        <div id="askThread" class="ask-thread">
+          <p class="muted">Ask a question on the left to get a plain-language answer grounded in your script metadata, scope locks, code, and SandboxDB state.</p>
+        </div>
+      </div>
     </div>
   </section>
 
-  <!-- TAB 3.5: BUILD LOGS & LLM CoT -->
+  <!-- TAB 4: FIX INBOX -->
+  <section id="tab-fixes" class="tab-pane">
+    <div class="card">
+      <h2>🛠️ Runtime &amp; Self-Check Fix Proposals</h2>
+      <p class="muted">Populated automatically when a script errors at runtime or when <code>.check</code> detects a mismatch. Accepting a fix tests it through the self-test harness and bumps the version (<code>vN+1</code>).</p>
+      <div id="fixesList"><p class="muted">No fix proposals yet.</p></div>
+    </div>
+  </section>
+
+  <!-- TAB 5: BUILD LOGS & LLM CoT -->
   <section id="tab-traces" class="tab-pane">
     <div class="card">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px">
-        <div>
+      <div class="row between" style="margin-bottom:10px">
+        <div style="min-width:0">
           <h2 style="margin:0">🧠 LLM Chain-of-Thought (CoT) &amp; Build Harness Logs</h2>
-          <p class="muted" style="margin:4px 0 0">Captures native model thinking (<code>reasoning_content</code>, <code>&lt;think&gt;</code>, Gemini thoughts, Anthropic thinking), structured design rationale, and every self-test harness attempt.</p>
+          <p class="muted" style="margin:4px 0 0">Captures native model thinking, design rationale, self-test harness runs, <code>.check</code> verifications, and <code>.ask</code> traces.</p>
         </div>
         <div class="row">
           <button onclick="loadTraces()">↻ Reload</button>
           <button class="danger" onclick="clearTraces()">Clear Traces</button>
         </div>
       </div>
+      <div class="filter-bar" id="traceFilters">
+        <button class="filter-btn active" data-stage="all" onclick="setTraceFilter('all')">All</button>
+        <button class="filter-btn" data-stage="proposal" onclick="setTraceFilter('proposal')">Proposals</button>
+        <button class="filter-btn" data-stage="synthesize" onclick="setTraceFilter('synthesize')">Synthesize</button>
+        <button class="filter-btn" data-stage="harness" onclick="setTraceFilter('harness')">Harness</button>
+        <button class="filter-btn" data-stage="self_check" onclick="setTraceFilter('self_check')">Self-Check</button>
+        <button class="filter-btn" data-stage="ask" onclick="setTraceFilter('ask')">Ask</button>
+        <button class="filter-btn" data-stage="error" onclick="setTraceFilter('error')">Fixes</button>
+      </div>
       <div id="allTracesBox"><p class="muted">No build traces recorded yet.</p></div>
     </div>
   </section>
 
-  <!-- TAB 4: SANDBOX DB & LOGS -->
+  <!-- TAB 6: SANDBOX DB, KV & SYSTEM ERRORS -->
   <section id="tab-db" class="tab-pane">
     <div class="grid-2">
       <div class="card">
-        <h2>🗄️ Per-Sandbox SQLite Explorer</h2>
+        <h2>🗄️ Per-Sandbox SQLite &amp; KV Explorer</h2>
         <label>Select Script</label>
-        <select id="dbScriptSelect" onchange="loadSandboxDb()"></select>
+        <select id="dbScriptSelect" onchange="loadSandboxDbAndKv()"></select>
         <div id="dbStatsBox" style="margin-top:10px"></div>
         <div id="dbTablesList" style="margin-top:10px"></div>
-        <div class="row" style="margin-top:12px">
-          <button onclick="loadSandboxDb()">↻ Reload DB</button>
+        <div class="row mobile-stack" style="margin-top:12px">
+          <button onclick="loadSandboxDbAndKv()">↻ Reload DB &amp; KV</button>
           <button class="danger" onclick="resetSandboxDb()">Reset Sandbox DB</button>
         </div>
+
+        <div class="section-box" style="margin-top:14px">
+          <h3>🔑 Script KV Store</h3>
+          <div id="kvListBox"><p class="muted">Select a script to view KV keys.</p></div>
+        </div>
       </div>
+
       <div>
         <div class="card">
           <h3>Read-Only SQL Query (<code>SELECT</code> / <code>WITH</code>)</h3>
-          <textarea id="dbSqlInput" class="code" style="min-height:80px" placeholder="SELECT * FROM sqlite_master;"></textarea>
-          <div class="row" style="margin-top:8px">
+          <textarea id="dbSqlInput" class="code" style="min-height:90px" placeholder="SELECT * FROM sqlite_master;"></textarea>
+          <div class="row mobile-stack" style="margin-top:8px">
             <button class="primary" onclick="runSandboxQuery()">▶ Run SELECT</button>
           </div>
-          <div id="dbQueryOut" style="overflow-x:auto"></div>
+          <div id="dbQueryOut"></div>
         </div>
+
         <div class="card">
-          <div class="row" style="justify-content:space-between">
-            <h3>System Error Logs</h3>
-            <button class="danger" onclick="clearErrors()">Clear Logs</button>
+          <div class="row between" style="margin-bottom:8px">
+            <h3 style="margin:0">System Error Logs</h3>
+            <button class="sm danger" onclick="clearErrors()">Clear Logs</button>
           </div>
           <div id="errorLogsBox"><p class="muted">Loading…</p></div>
         </div>
@@ -295,75 +801,42 @@
 </main>
 
 <script>
-let state = { chats: [], scripts: [], proposals: [], fixes: [], traces: [], selectedScriptId: null };
+const state = {
+  chats: [],
+  scripts: [],
+  proposals: [],
+  fixes: [],
+  traces: [],
+  traceFilter: 'all',
+  selectedScriptId: null,
+  askHistory: [],
+  anthropicConfigured: false,
+  anthropicModel: null,
+};
 let tracePollTimer = null;
-
-function startLiveTracePoll(label) {
-  const badge = document.getElementById('liveTraceBadge');
-  if (badge) { badge.className = 'pill warn'; badge.textContent = '● ' + label; }
-  if (tracePollTimer) clearInterval(tracePollTimer);
-  loadTraces();
-  tracePollTimer = setInterval(() => loadTraces(), 1200);
-}
-
-function stopLiveTracePoll() {
-  if (tracePollTimer) { clearInterval(tracePollTimer); tracePollTimer = null; }
-  const badge = document.getElementById('liveTraceBadge');
-  if (badge) { badge.className = 'pill ok'; badge.textContent = 'Idle'; }
-  loadTraces();
-}
-
-function renderTraceCard(t, openCot = false) {
-  const cls = t.status === 'ok' ? 'ok' : 'err';
-  const model = t.model ? `${t.provider || ''}/${t.model}` : 'sandbox-harness';
-  const eid = t.entity_id != null ? `#${t.entity_id}` : '';
-  return `
-    <div class="card" style="background:var(--bg);padding:10px 12px;margin-bottom:8px">
-      <div class="row" style="justify-content:space-between">
-        <div>
-          <span class="pill ${cls}">${esc(t.stage)}</span>
-          <span class="muted" style="margin-left:6px">${esc(t.entity_kind)} ${esc(eid)} · <code>${esc(model)}</code></span>
-        </div>
-        <span class="muted">${t.duration_ms}ms${t.tokens ? ` · ${t.tokens} tok` : ''} · ${esc(t.created_at)}</span>
-      </div>
-      ${t.log_text ? `<pre style="margin-top:6px;white-space:pre-wrap">${esc(t.log_text)}</pre>` : ''}
-      ${t.reasoning_text ? `
-        <details ${openCot ? 'open' : ''}>
-          <summary>🧠 LLM Chain-of-Thought (CoT) — ${t.reasoning_text.length} chars</summary>
-          <pre style="white-space:pre-wrap;color:#cbd5e1">${esc(t.reasoning_text)}</pre>
-        </details>
-      ` : ''}
-    </div>
-  `;
-}
-
-async function loadTraces() {
-  try {
-    const traces = await api('/api/traces?limit=40');
-    state.traces = traces;
-    document.getElementById('cntTraces').textContent = traces.length;
-    const liveBox = document.getElementById('liveTracesBox');
-    if (liveBox) {
-      liveBox.innerHTML = traces.length
-        ? traces.slice(0, 5).map((t, i) => renderTraceCard(t, i === 0)).join('')
-        : '<p class="muted">No build traces yet.</p>';
-    }
-    const allBox = document.getElementById('allTracesBox');
-    if (allBox) {
-      allBox.innerHTML = traces.length
-        ? traces.map((t, i) => renderTraceCard(t, i === 0)).join('')
-        : '<p class="muted">No build traces recorded yet.</p>';
-    }
-  } catch (_) {}
-}
-
-async function clearTraces() {
-  try { await api('/api/traces/clear', { method: 'POST' }); loadTraces(); }
-  catch (e) { showToast(esc(e.message), 'err'); }
-}
+let toastTimer = null;
 
 function esc(s) {
-  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(s ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function chatLabel(chatId, threadId) {
+  const found = state.chats.find(c => c.chat_id === chatId);
+  const base = found ? `${found.title} (${chatId})` : `${chatId}`;
+  if (threadId === null || threadId === undefined) return `${base} · all topics`;
+  if (threadId === 0) return `${base} · General`;
+  return `${base} · topic #${threadId}`;
+}
+
+function setBadgeCount(elId, count) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.textContent = count;
+  el.classList.toggle('zero', !count);
 }
 
 function showToast(msg, kind = 'ok') {
@@ -371,14 +844,16 @@ function showToast(msg, kind = 'ok') {
   el.className = 'banner ' + kind;
   el.innerHTML = msg;
   el.style.display = 'block';
-  setTimeout(() => { el.style.display = 'none'; }, 7000);
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = 'none'; }, 6500);
 }
 
 function switchTab(name) {
   document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab-pane').forEach(p => p.classList.toggle('active', p.id === 'tab-' + name));
-  if (name === 'db') { loadSandboxDb(); loadErrors(); }
+  if (name === 'db') { loadSandboxDbAndKv(); loadErrors(); }
   if (name === 'traces') { loadTraces(); }
+  if (name === 'ask') { renderAskSelector(); }
 }
 
 async function api(url, opts = {}) {
@@ -390,6 +865,91 @@ async function api(url, opts = {}) {
   if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
   return data;
 }
+
+// ── Live Trace Polling ──
+
+function startLiveTracePoll(label) {
+  const badge = document.getElementById('liveTraceBadge');
+  if (badge) { badge.className = 'pill warn'; badge.textContent = '● ' + label; }
+  if (tracePollTimer) clearInterval(tracePollTimer);
+  loadTraces();
+  tracePollTimer = setInterval(() => loadTraces(), 1500);
+}
+
+function stopLiveTracePoll() {
+  if (tracePollTimer) { clearInterval(tracePollTimer); tracePollTimer = null; }
+  const badge = document.getElementById('liveTraceBadge');
+  if (badge) { badge.className = 'pill ok'; badge.textContent = 'Idle'; }
+  loadTraces();
+}
+
+function setTraceFilter(stage) {
+  state.traceFilter = stage;
+  document.querySelectorAll('#traceFilters .filter-btn').forEach(b => {
+    b.classList.toggle('active', b.dataset.stage === stage);
+  });
+  renderTraces();
+}
+
+function renderTraceCard(t, openCot = false) {
+  const cls = t.status === 'ok' ? 'ok' : 'err';
+  const model = t.model ? `${t.provider || ''}/${t.model}` : 'sandbox-harness';
+  const eid = t.entity_id != null ? `#${t.entity_id}` : '';
+  return `
+    <div class="card inset">
+      <div class="row between">
+        <div class="row" style="gap:6px">
+          <span class="pill ${cls}">${esc(t.stage)}</span>
+          <span class="muted">${esc(t.entity_kind)} ${esc(eid)} · <code>${esc(model)}</code></span>
+        </div>
+        <span class="muted">${t.duration_ms}ms${t.tokens ? ` · ${t.tokens} tok` : ''}</span>
+      </div>
+      ${t.log_text ? `<pre class="wrap" style="margin-top:6px">${esc(t.log_text)}</pre>` : ''}
+      ${t.reasoning_text ? `
+        <details ${openCot ? 'open' : ''}>
+          <summary>🧠 LLM Chain-of-Thought (CoT) — ${t.reasoning_text.length} chars</summary>
+          <pre class="wrap" style="color:#cbd5e1">${esc(t.reasoning_text)}</pre>
+        </details>
+      ` : ''}
+    </div>
+  `;
+}
+
+function renderTraces() {
+  const traces = state.traces;
+  setBadgeCount('cntTraces', traces.length);
+
+  const liveBox = document.getElementById('liveTracesBox');
+  if (liveBox) {
+    liveBox.innerHTML = traces.length
+      ? traces.slice(0, 4).map((t, i) => renderTraceCard(t, i === 0)).join('')
+      : '<p class="muted">No build traces yet.</p>';
+  }
+
+  const allBox = document.getElementById('allTracesBox');
+  if (allBox) {
+    const filtered = state.traceFilter === 'all'
+      ? traces
+      : traces.filter(t => (t.stage || '').toLowerCase().includes(state.traceFilter));
+    allBox.innerHTML = filtered.length
+      ? filtered.map((t, i) => renderTraceCard(t, i === 0)).join('')
+      : '<p class="muted">No traces match this filter.</p>';
+  }
+}
+
+async function loadTraces() {
+  try {
+    state.traces = await api('/api/traces?limit=50');
+    renderTraces();
+  } catch (_) {}
+}
+
+async function clearTraces() {
+  try { await api('/api/traces/clear', { method: 'POST' }); loadTraces(); }
+  catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+// ── Global Refresh & Health ──
 
 async function refreshAll() {
   try {
@@ -411,8 +971,9 @@ async function refreshAll() {
     renderScriptsList();
     renderFixes();
     renderDbSelector();
+    renderAskSelector();
     loadTraces();
-    if (state.selectedScriptId) await selectScript(state.selectedScriptId);
+    if (state.selectedScriptId) await selectScript(state.selectedScriptId, false);
   } catch (e) {
     showToast('Refresh failed: ' + esc(e.message), 'err');
   }
@@ -435,11 +996,20 @@ function renderHealth(h) {
     if (h.auth?.hint) document.getElementById('passHint').textContent = 'Hint: ' + h.auth.hint;
   }
   document.getElementById('llmPill').textContent = (h.llm_provider || '?') + ' / ' + (h.llm_model || '?');
+  state.anthropicConfigured = !!h.anthropic_configured;
+  state.anthropicModel = h.anthropic_model || 'opus-latest';
+  const anthPill = document.getElementById('anthPill');
+  if (anthPill) {
+    anthPill.style.display = state.anthropicConfigured ? 'inline-flex' : 'none';
+    anthPill.textContent = '⚡ Anthropic (' + state.anthropicModel + ')';
+  }
+  const propLlmWrap = document.getElementById('propLlmWrap');
+  if (propLlmWrap) propLlmWrap.style.display = state.anthropicConfigured ? 'block' : 'none';
   document.getElementById('statsPill').textContent =
     `${h.scripts_active || 0} active · ${h.scripts_draft || 0} draft · ${h.uptime_secs || 0}s`;
-  document.getElementById('cntProposals').textContent = h.pending_proposals || 0;
-  document.getElementById('cntScripts').textContent = h.scripts_total || 0;
-  document.getElementById('cntFixes').textContent = h.pending_fixes || 0;
+  setBadgeCount('cntProposals', h.pending_proposals || 0);
+  setBadgeCount('cntScripts', h.scripts_total || 0);
+  setBadgeCount('cntFixes', h.pending_fixes || 0);
 }
 
 async function submitPhone() {
@@ -463,6 +1033,8 @@ async function submitPassword() {
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
 }
+
+// ── Chats & Forum Topics ──
 
 function renderChatSelectors() {
   const sel = document.getElementById('propChat');
@@ -502,9 +1074,10 @@ async function createProposal() {
   const tidRaw = document.getElementById('propTopic').value;
   const replyRaw = document.getElementById('propReplyId').value.trim();
   const prompt = document.getElementById('propPrompt').value.trim();
+  const llmOverride = document.getElementById('propLlmOverride')?.value || null;
   if (!chatId || !prompt) return showToast('Select a chat and enter an instruction.', 'warn');
   const btn = document.getElementById('btnPropose');
-  btn.disabled = true; btn.textContent = 'Thinking…';
+  btn.disabled = true; btn.textContent = '⏳ Drafting proposal…';
   startLiveTracePoll('Proposing…');
   try {
     const res = await api('/api/proposals', {
@@ -514,6 +1087,7 @@ async function createProposal() {
         thread_id: tidRaw === '' ? null : Number(tidRaw),
         reply_to_msg_id: replyRaw === '' ? null : Number(replyRaw),
         prompt,
+        llm_override: llmOverride,
       }),
     });
     document.getElementById('propPrompt').value = '';
@@ -527,6 +1101,73 @@ async function createProposal() {
   }
 }
 
+function parseProposalSamples(p) {
+  if (!p.pending_context_json) return [];
+  try { return JSON.parse(p.pending_context_json) || []; } catch (_) { return []; }
+}
+
+function renderProposalContextBox(p) {
+  const samples = parseProposalSamples(p);
+  const st = p.context_consent_status || 'none';
+  const fetchBar = `
+    <div class="row stretch mobile-stack" style="margin-top:8px">
+      <select id="ctxChat-${p.id}">
+        <option value="">Target scope (${esc(chatLabel(p.chat_id, p.thread_id))})</option>
+        ${state.chats.map(c => `<option value="${c.chat_id}">${esc(c.title)} (${c.chat_id})</option>`).join('')}
+      </select>
+      <input id="ctxQuery-${p.id}" placeholder="Optional keyword filter…" />
+      <button class="sm" onclick="fetchProposalSamples(${p.id})">🔍 Fetch Relevant Msgs</button>
+    </div>
+  `;
+
+  if (st === 'awaiting_confirmation' && samples.length) {
+    return `
+      <div class="section-box" style="border-color:rgba(245,158,11,0.45)">
+        <div class="row between" style="margin-bottom:6px">
+          <b>🔒 Confirm Group Context (${samples.length} msg${samples.length > 1 ? 's' : ''})</b>
+          <span class="pill warn">NOT sent to LLM yet</span>
+        </div>
+        <p class="muted" style="margin:0 0 8px">Review these locally-fetched relevant messages. Uncheck any you don't want to share, then approve before building or steering:</p>
+        ${samples.map(s => `
+          <label class="check-row" style="cursor:pointer;font-weight:400;margin:0;color:var(--text)">
+            <span style="display:flex;gap:8px;align-items:flex-start;min-width:0">
+              <input type="checkbox" class="ctx-chk-${p.id}" value="${s.msg_id}" checked style="width:auto;margin-top:3px" />
+              <span style="min-width:0;overflow-wrap:anywhere">
+                <b>${esc(s.sender_name)}</b> <span class="muted">[${esc(s.chat_title)} #${s.msg_id}]</span><br/>
+                <span class="muted">${esc(s.text)}</span>
+              </span>
+            </span>
+          </label>
+        `).join('')}
+        <div class="row mobile-stack" style="margin-top:8px">
+          <button class="ok sm" onclick="approveProposalSamples(${p.id})">✅ Approve Selected for LLM</button>
+          <button class="danger sm" onclick="denyProposalSamples(${p.id})">🚫 Don't Share</button>
+        </div>
+        ${fetchBar}
+      </div>
+    `;
+  }
+
+  if (st === 'approved' && samples.length) {
+    return `
+      <div class="section-box" style="border-color:rgba(34,197,94,0.4)">
+        <div class="row between">
+          <span>✅ <b>${samples.length} group sample message(s) approved</b> for LLM build/steer</span>
+          <button class="sm danger" onclick="denyProposalSamples(${p.id})">🚫 Revoke</button>
+        </div>
+        ${fetchBar}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="section-box">
+      <div class="muted">🔒 Optional: fetch relevant group messages locally for review before sharing with the LLM.</div>
+      ${fetchBar}
+    </div>
+  `;
+}
+
 function renderProposals() {
   const box = document.getElementById('proposalsList');
   if (!state.proposals.length) { box.innerHTML = '<p class="muted">No proposals yet.</p>'; return; }
@@ -534,18 +1175,22 @@ function renderProposals() {
     const stCls = p.status === 'implemented' ? 'ok' : p.status === 'denied' ? 'err' : 'warn';
     const isPending = p.status === 'pending' || p.status === 'steering';
     return `
-      <div class="card" style="background:var(--panel-2);margin-bottom:10px">
-        <div class="row" style="justify-content:space-between">
-          <div><b>Proposal #P${p.id}</b> <span class="muted">scope ${p.chat_id}${p.thread_id != null ? ':' + p.thread_id : ''}</span></div>
+      <div class="card sub">
+        <div class="row between">
+          <div>
+            <b>Proposal #P${p.id}</b>
+            <span class="muted"> · ${esc(chatLabel(p.chat_id, p.thread_id))}</span>
+          </div>
           <span class="pill ${stCls}">${esc(p.status)}</span>
         </div>
         <div class="proposal-body">${p.proposal_markdown}</div>
         ${isPending ? `
-          <div class="row" style="margin-top:8px">
-            <input id="steer-${p.id}" placeholder="Steer proposal (e.g. 'use SQLite DB instead of KV, post at 18:00 UTC')…" style="flex:1" />
+          ${renderProposalContextBox(p)}
+          <div class="row stretch mobile-stack" style="margin-top:8px">
+            <input id="steer-${p.id}" placeholder="Steer proposal (e.g. 'use SQLite DB, react with 🏆', or 'usa claude')…" />
             <button onclick="steerProposal(${p.id})">✏️ Steer</button>
           </div>
-          <div class="row" style="margin-top:8px">
+          <div class="row mobile-stack" style="margin-top:8px">
             <button class="primary" id="confirmBtn-${p.id}" onclick="confirmProposal(${p.id})">✅ Confirm, Build &amp; Self-Test</button>
             <button class="danger" onclick="denyProposal(${p.id})">✕ Deny</button>
           </div>
@@ -553,6 +1198,43 @@ function renderProposals() {
       </div>
     `;
   }).join('');
+}
+
+async function fetchProposalSamples(id) {
+  const cidRaw = document.getElementById('ctxChat-' + id)?.value || '';
+  const query = document.getElementById('ctxQuery-' + id)?.value.trim() || null;
+  try {
+    const res = await api(`/api/proposals/${id}/context/fetch`, {
+      method: 'POST',
+      body: JSON.stringify({
+        chat_ids: cidRaw ? [Number(cidRaw)] : [],
+        query,
+      }),
+    });
+    showToast(`Fetched ${(res.samples || []).length} relevant message(s) locally — review & confirm before LLM exposure.`, 'info');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function approveProposalSamples(id) {
+  const checked = Array.from(document.querySelectorAll(`.ctx-chk-${id}:checked`)).map(x => Number(x.value));
+  if (!checked.length) return showToast('Select at least one message (or click Don\'t Share).', 'warn');
+  try {
+    const res = await api(`/api/proposals/${id}/context/approve`, {
+      method: 'POST',
+      body: JSON.stringify({ msg_ids: checked }),
+    });
+    showToast(`Approved ${res.approved_count} group message(s) for LLM on Proposal #P${id}.`, 'ok');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function denyProposalSamples(id) {
+  try {
+    await api(`/api/proposals/${id}/context/deny`, { method: 'POST' });
+    showToast(`Group messages cleared for Proposal #P${id} (will not be shared with LLM).`, 'warn');
+    refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
 async function steerProposal(id) {
@@ -569,7 +1251,7 @@ async function steerProposal(id) {
 
 async function confirmProposal(id) {
   const btn = document.getElementById('confirmBtn-' + id);
-  if (btn) { btn.disabled = true; btn.textContent = 'Building & Self-Testing…'; }
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Building & Self-Testing…'; }
   startLiveTracePoll(`Building & testing #P${id}…`);
   try {
     const res = await api(`/api/proposals/${id}/confirm`, { method: 'POST' });
@@ -599,9 +1281,13 @@ function renderHarnessReport(res) {
   box.style.display = 'block';
   box.innerHTML = `
     <div class="banner ${h.passed ? 'ok' : 'warn'}">
-      <b>Self-Test Harness (${h.attempts} attempt${h.attempts > 1 ? 's' : ''}${h.repaired ? ' · self-repaired' : ''}):</b>
-      ${h.passed ? 'All checks passed!' : 'Some checks failed — review draft before approving.'}
-      <button style="float:right" onclick="openScript(${res.script.id})">Inspect Draft #${res.script.id} →</button>
+      <div class="row between">
+        <span>
+          <b>Self-Test Harness (${h.attempts} attempt${h.attempts > 1 ? 's' : ''}${h.repaired ? ' · self-repaired' : ''}):</b>
+          ${h.passed ? 'All checks passed!' : 'Some checks failed — review draft before approving.'}
+        </span>
+        <button class="sm" onclick="openScript(${res.script.id})">Inspect Draft #${res.script.id} →</button>
+      </div>
     </div>
     <div style="margin-bottom:12px">
       ${(h.checks || []).map(c => `
@@ -609,39 +1295,59 @@ function renderHarnessReport(res) {
           <span>${c.ok ? '✅' : '❌'} <b>${esc(c.name)}</b> — ${esc(c.summary)}</span>
           <span class="muted">${c.duration_ms}ms</span>
         </div>
-        ${c.error ? `<pre style="color:#fca5a5">${esc(c.error)}</pre>` : ''}
+        ${c.error ? `<pre class="wrap" style="color:#fca5a5">${esc(c.error)}</pre>` : ''}
       `).join('')}
     </div>
   `;
 }
 
-// ── Scripts & Versions ──
+// ── Scripts, Versions & Self-Check (.check) ──
 
 function openScript(id) {
   switchTab('scripts');
-  selectScript(id);
+  selectScript(id, true);
+}
+
+function openAskForScript(id) {
+  switchTab('ask');
+  const sel = document.getElementById('askScriptSelect');
+  if (sel) sel.value = String(id);
+  document.getElementById('askQuestion')?.focus();
 }
 
 function renderScriptsList() {
   const box = document.getElementById('scriptsList');
-  if (!state.scripts.length) { box.innerHTML = '<p class="muted">No scripts yet.</p>'; return; }
-  box.innerHTML = state.scripts.map(item => {
+  const needle = (document.getElementById('scriptFilter')?.value || '').trim().toLowerCase();
+  const list = state.scripts.filter(item => {
+    if (!needle) return true;
     const s = item.script;
+    return (`#${s.id} ${s.name} ${s.description} ${s.status}`).toLowerCase().includes(needle);
+  });
+  if (!list.length) {
+    box.innerHTML = `<p class="muted">${state.scripts.length ? 'No matching scripts.' : 'No scripts yet.'}</p>`;
+    return;
+  }
+  box.innerHTML = list.map(item => {
+    const s = item.script;
+    const scopes = item.scopes || [];
     const stCls = s.status === 'active' ? 'ok' : s.status === 'errored' ? 'err' : 'warn';
+    const scopeSummary = scopes.length > 1
+      ? `${chatLabel(s.chat_id, s.thread_id)} +${scopes.length - 1} shared`
+      : chatLabel(s.chat_id, s.thread_id);
     return `
-      <div class="list-item ${state.selectedScriptId === s.id ? 'selected' : ''}" onclick="selectScript(${s.id})">
-        <div class="row" style="justify-content:space-between">
+      <div class="list-item ${state.selectedScriptId === s.id ? 'selected' : ''}" onclick="selectScript(${s.id}, true)">
+        <div class="row between">
           <b>#${s.id} ${esc(s.name)} <span class="muted">v${s.version}</span></b>
           <span class="pill ${stCls}">${esc(s.status)}</span>
         </div>
-        <div class="muted" style="margin-top:3px">${esc(s.trigger_kind)} · scope ${s.chat_id}${s.thread_id != null ? ':' + s.thread_id : ''}</div>
-        <div class="muted">${esc(s.description)}</div>
+        <div class="muted" style="margin-top:3px">${esc(s.trigger_kind)} · ${esc(scopeSummary)}</div>
+        <div class="muted" style="margin-top:2px">${esc(s.description)}</div>
       </div>
     `;
   }).join('');
 }
 
-async function selectScript(id) {
+async function selectScript(id, scrollIntoViewOnMobile = false) {
   state.selectedScriptId = id;
   renderScriptsList();
   try {
@@ -654,36 +1360,123 @@ async function selectScript(id) {
     const allCaps = ['read_history', 'send_message', 'react', 'kv_storage', 'db_storage', 'llm_call'];
     const revs = detail.revisions || [];
     const traces = detail.traces || [];
+    const scopes = detail.scopes || [];
+    const stCls = s.status === 'active' ? 'ok' : s.status === 'errored' ? 'err' : 'warn';
+    const llmSelectOptions = `
+      <option value="">Default (Open)</option>
+      <option value="opus">Anthropic Opus (Latest)</option>
+      <option value="sonnet">Anthropic Sonnet</option>
+      <option value="haiku">Anthropic Haiku</option>
+    `;
 
-    document.getElementById('scriptDetail').innerHTML = `
-      <div class="row" style="justify-content:space-between">
-        <h2>#${s.id} ${esc(s.name)} <span class="pill info">v${s.version}</span> <span class="pill">${esc(s.status)}</span></h2>
+    const detailEl = document.getElementById('scriptDetail');
+    detailEl.innerHTML = `
+      <div class="row between" style="gap:10px">
+        <div class="row" style="gap:6px">
+          <h2 style="margin:0">#${s.id} ${esc(s.name)}</h2>
+          <span class="pill info">v${s.version}</span>
+          <span class="pill ${stCls}">${esc(s.status)}</span>
+        </div>
         <div class="row">
+          <button onclick="openAskForScript(${s.id})">💬 Ask</button>
           <button onclick="runScript(${s.id}, true)">🧪 Dry Run</button>
-          ${s.status !== 'active' ? `<button class="ok" onclick="approveScript(${s.id})">✅ Approve</button>` : `<button onclick="pauseScript(${s.id})">⏸️ Pause</button>`}
+          ${s.status !== 'active'
+            ? `<button class="ok" onclick="approveScript(${s.id})">✅ Approve</button>`
+            : `<button onclick="pauseScript(${s.id})">⏸️ Pause</button>`}
           ${s.status === 'active' ? `<button class="primary" onclick="runScript(${s.id}, false)">▶ Run Live</button>` : ''}
-          <button class="danger" onclick="deleteScript(${s.id})">🗑️</button>
+          <button class="danger" onclick="deleteScript(${s.id})" title="Delete script">🗑️</button>
         </div>
       </div>
-      <p class="muted">${esc(s.description)} · Scope <code>${s.chat_id}${s.thread_id != null ? ':' + s.thread_id : ''}</code> · Trigger <code>${esc(s.trigger_kind)}</code>${s.cron_expr ? ' · Cron <code>' + esc(s.cron_expr) + '</code>' : ''}</p>
+
+      <p class="muted" style="margin:8px 0">
+        ${esc(s.description)}<br/>
+        Trigger: <code>${esc(s.trigger_kind)}</code>
+        ${s.cron_expr ? ` · Cron: <code>${esc(s.cron_expr)}</code>` : ''}
+        ${s.match_regex ? ` · Regex: <code>/${esc(s.match_regex)}/</code>` : ''}
+      </p>
+
+      <div class="row" style="margin-bottom:8px;gap:6px">
+        <span class="muted">🔒 Attached scopes:</span>
+        ${scopes.length
+          ? scopes.map((sc, idx) => `
+              <span class="pill info">
+                ${esc(chatLabel(sc.chat_id, sc.thread_id))}${idx === 0 ? ' · primary' : ''}
+                ${scopes.length > 1 ? `<button class="sm danger" style="padding:0 5px;min-height:18px;margin-left:4px" onclick="detachScope(${s.id}, ${sc.id})" title="Detach scope">✕</button>` : ''}
+              </span>
+            `).join('')
+          : `<span class="pill info">${esc(chatLabel(s.chat_id, s.thread_id))}</span>`}
+      </div>
       ${(detail.warnings || []).map(w => `<div class="banner warn">⚠️ ${esc(w)}</div>`).join('')}
 
       <div id="runOutputBox"></div>
 
-      <label>Revise via LLM (runs self-test harness &amp; creates v${s.version + 1})</label>
-      <div class="row">
-        <input id="reviseInput" placeholder="e.g. Also include reactions in score calculation" style="flex:1" />
-        <button onclick="reviseScript(${s.id})">✨ Revise</button>
+      <!-- Two-Mode Import Script to Another Chat / Channel / Topic -->
+      <div class="section-box">
+        <div class="row between" style="margin-bottom:6px">
+          <h3 style="margin:0">📥 Import to Another Chat / Channel (<code>.import</code>)</h3>
+          <button class="sm" onclick="refreshChats()">↻ Sync Dialogs</button>
+        </div>
+        <p class="muted" style="margin:0 0 8px">Choose <b>Clone</b> (default: independent draft script + fresh isolated SandboxDB/KV) or <b>Shared Sandbox</b> (attach channel to this SAME script, SQLite DB &amp; KV).</p>
+        <div class="grid-auto">
+          <div>
+            <label style="margin-top:0">Import Mode</label>
+            <select id="importMode" onchange="toggleImportNameField()">
+              <option value="clone" selected>📋 Clone — Isolated Sandbox (default)</option>
+              <option value="shared">🔗 Shared Sandbox — Same Script &amp; DB</option>
+            </select>
+          </div>
+          <div>
+            <label style="margin-top:0">Target Chat / Channel</label>
+            <select id="importChat" onchange="loadTopicsFor('importChat','importTopic')">
+              ${state.chats.length
+                ? state.chats.map(c => `<option value="${c.chat_id}">${esc(c.title)} (${c.chat_id}${c.is_forum ? ' · forum' : ''})</option>`).join('')
+                : '<option value="">No cached chats — click Sync Dialogs</option>'}
+            </select>
+          </div>
+          <div>
+            <label style="margin-top:0">Target Forum Topic (optional)</label>
+            <select id="importTopic"><option value="">Entire chat / channel (all topics)</option></select>
+          </div>
+          <div id="importNameWrap">
+            <label style="margin-top:0">Custom Name (optional, clone only)</label>
+            <input id="importName" placeholder="${esc(s.name)}" />
+          </div>
+        </div>
+        <div class="row mobile-stack" style="margin-top:8px">
+          <button class="primary" id="btnImportScript" onclick="importScriptToTarget(${s.id})">📥 Import Script</button>
+        </div>
       </div>
 
-      <label>Capabilities (delete_message permanently forbidden; react is 🤖 only)</label>
+      <!-- On-Demand Self-Check (.check) -->
+      <div class="section-box">
+        <h3>🔍 Self-Check on a Specific Message (<code>.check</code>)</h3>
+        <p class="muted" style="margin:0 0 8px">Replays this script in isolated dry-run mode on any message ID in its chat, compares Expected vs Actual via LLM, and auto-proposes a <code>.fix</code> on mismatch.</p>
+        <div class="grid-auto">
+          <input id="checkMsgId" type="number" placeholder="Telegram Message ID (e.g. 6373)" />
+          <input id="checkExpected" placeholder="Optional expected behavior note…" />
+          ${state.anthropicConfigured ? `<select id="checkLlmOverride">${llmSelectOptions}</select>` : ''}
+        </div>
+        <div class="row mobile-stack" style="margin-top:8px">
+          <button class="info" id="btnSelfCheck" onclick="runSelfCheck(${s.id})">🔍 Run Self-Check</button>
+        </div>
+        <div id="selfCheckOut" style="margin-top:10px"></div>
+      </div>
+
+      <label>Revise via LLM (runs self-test harness &amp; saves v${s.version + 1} as draft)</label>
+      <div class="row stretch mobile-stack">
+        <input id="reviseInput" placeholder="e.g. React with 🏆 on personal bests (tip: mention 'usa claude' to use Anthropic)" />
+        ${state.anthropicConfigured ? `<select id="reviseLlmOverride" style="max-width:200px">${llmSelectOptions}</select>` : ''}
+        <button id="btnRevise" onclick="reviseScript(${s.id})">✨ Revise</button>
+      </div>
+
+      <label>Capabilities (delete_message permanently forbidden · react supports any emoji · forwarded msgs ignored)</label>
       <div class="caps-grid">
         ${allCaps.map(c => `<label class="cap-chip"><input type="checkbox" class="cap-box" value="${c}" ${caps.includes(c) ? 'checked' : ''} /> ${c}</label>`).join('')}
       </div>
 
       <label>JavaScript Code</label>
       <textarea id="codeEditor" class="code">${esc(s.code)}</textarea>
-      <div class="row" style="margin-top:8px">
+      <div class="row mobile-stack" style="margin-top:8px">
         <button onclick="saveManual(${s.id})">💾 Save as v${s.version + 1} (draft)</button>
       </div>
 
@@ -696,7 +1489,7 @@ async function selectScript(id) {
               <span>${esc(r.change_summary || 'Snapshot')}</span>
               <span class="muted">· ${esc(r.created_at)}</span>
             </div>
-            ${r.version !== s.version ? `<button onclick="rollbackScript(${s.id}, ${r.version})">⏪ Rollback</button>` : '<span class="pill ok">current</span>'}
+            ${r.version !== s.version ? `<button class="sm" onclick="rollbackScript(${s.id}, ${r.version})">⏪ Rollback</button>` : '<span class="pill ok">current</span>'}
           </div>
           <details style="margin:4px 0 8px">
             <summary>View v${r.version} code</summary>
@@ -706,9 +1499,9 @@ async function selectScript(id) {
       </details>
 
       <details style="margin-top:10px">
-        <summary>🧠 LLM CoT &amp; Build Logs (${traces.length} traces)</summary>
+        <summary>🧠 LLM CoT, Self-Checks &amp; Build Logs (${traces.length} traces)</summary>
         <div style="margin-top:8px">
-          ${traces.length ? traces.map(t => renderTraceCard(t, false)).join('') : '<p class="muted">No build traces recorded for this script.</p>'}
+          ${traces.length ? traces.map(t => renderTraceCard(t, false)).join('') : '<p class="muted">No traces recorded for this script.</p>'}
         </div>
       </details>
 
@@ -719,12 +1512,132 @@ async function selectScript(id) {
             <span>${r.status === 'ok' ? '✅' : '❌'} Run #${r.id} (${esc(r.trigger_source)}${r.dry_run ? ' · DRY' : ''}) · ${r.duration_ms}ms${r.llm_calls ? ` · 🤖 ${r.llm_calls} LLM (${r.llm_tokens} tok)` : ''}</span>
             <span class="muted">${esc(r.created_at)}</span>
           </div>
-          ${r.error_message ? `<pre style="color:#fca5a5">${esc(r.error_message)}</pre>` : ''}
-          ${r.logs_text ? `<pre>${esc(r.logs_text)}</pre>` : ''}
+          ${r.error_message ? `<pre class="wrap" style="color:#fca5a5">${esc(r.error_message)}</pre>` : ''}
+          ${r.logs_text ? `<pre class="wrap">${esc(r.logs_text)}</pre>` : ''}
         `).join('') : '<p class="muted">No runs yet.</p>'}
       </details>
     `;
+
+    if (document.getElementById('importChat')?.value) {
+      loadTopicsFor('importChat', 'importTopic');
+    }
+
+    if (scrollIntoViewOnMobile && window.innerWidth <= 960) {
+      detailEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+function toggleImportNameField() {
+  const mode = document.getElementById('importMode')?.value || 'clone';
+  const wrap = document.getElementById('importNameWrap');
+  if (wrap) wrap.style.display = mode === 'clone' ? 'block' : 'none';
+}
+
+async function detachScope(scriptId, scopeId) {
+  if (!confirm(`Detach this channel/topic from Script #${scriptId}?`)) return;
+  try {
+    await api(`/api/scripts/${scriptId}/scopes/${scopeId}`, { method: 'DELETE' });
+    showToast(`Detached scope from Script #${scriptId}.`, 'warn');
+    await refreshAll();
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function importScriptToTarget(sourceId) {
+  const mode = document.getElementById('importMode')?.value || 'clone';
+  const chatVal = document.getElementById('importChat')?.value;
+  const tidRaw = document.getElementById('importTopic')?.value ?? '';
+  const nameRaw = mode === 'clone' ? (document.getElementById('importName')?.value.trim() || null) : null;
+  if (!chatVal) return showToast('Select a target chat or channel first.', 'warn');
+
+  const btn = document.getElementById('btnImportScript');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Importing…'; }
+  try {
+    const res = await api(`/api/scripts/${sourceId}/import`, {
+      method: 'POST',
+      body: JSON.stringify({
+        chat_id: Number(chatVal),
+        thread_id: tidRaw === '' ? null : Number(tidRaw),
+        mode,
+        name: nameRaw,
+      }),
+    });
+    if (res.mode === 'shared') {
+      showToast(`Attached channel to Script #${res.script.id} (${res.scopes.length} shared scope(s))!`, 'ok');
+    } else {
+      showToast(`Cloned #${sourceId} → #${res.script.id} (${esc(res.script.name)}) as draft!`, 'ok');
+    }
+    state.selectedScriptId = res.script.id;
+    await refreshAll();
+  } catch (e) {
+    showToast(esc(e.message), 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = '📥 Import Script'; }
+  }
+}
+
+async function runSelfCheck(scriptId) {
+  const msgIdRaw = document.getElementById('checkMsgId')?.value.trim();
+  const expectedNote = document.getElementById('checkExpected')?.value.trim() || null;
+  const llmOverride = document.getElementById('checkLlmOverride')?.value || null;
+  if (!msgIdRaw) return showToast('Enter a Telegram message ID to self-check.', 'warn');
+
+  const btn = document.getElementById('btnSelfCheck');
+  const out = document.getElementById('selfCheckOut');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Checking…'; }
+  out.innerHTML = '<div class="banner info">⏳ Replaying message in isolated sandbox &amp; analyzing Expected vs Actual with LLM…</div>';
+  startLiveTracePoll(`Self-checking #${scriptId}…`);
+
+  try {
+    const res = await api(`/api/scripts/${scriptId}/check`, {
+      method: 'POST',
+      body: JSON.stringify({
+        msg_id: Number(msgIdRaw),
+        expected_note: expectedNote,
+        llm_override: llmOverride,
+      }),
+    });
+    const cls = res.verdict === 'pass' ? 'ok' : res.verdict === 'error' ? 'err' : 'warn';
+    const icon = res.verdict === 'pass' ? '✅ PASS' : res.verdict === 'error' ? '❌ ERROR' : '⚠️ MISMATCH';
+    const regexPill = res.regex_matched === null || res.regex_matched === undefined
+      ? ''
+      : `<span class="pill ${res.regex_matched ? 'ok' : 'err'}">regex: ${res.regex_matched ? 'matched' : 'NO MATCH'}</span>`;
+
+    out.innerHTML = `
+      <div class="banner ${cls}">
+        <div class="row between" style="margin-bottom:6px">
+          <div>
+            <b>${icon}</b> on msg <code>#${res.target_msg_id}</code>
+            ${regexPill}
+            <span class="pill">replay: ${res.replay?.ok ? 'ok' : 'error'} (${res.replay?.duration_ms ?? 0}ms, ${(res.replay?.actions || []).length} action(s))</span>
+          </div>
+          ${res.fix_proposal ? `<button class="sm ok" onclick="switchTab('fixes')">Open Fix #F${res.fix_proposal.id} →</button>` : ''}
+        </div>
+        <div><b>Expected:</b> ${esc(res.expected)}</div>
+        <div style="margin-top:4px"><b>Actual:</b> ${esc(res.actual)}</div>
+        ${res.diagnosis ? `<div style="margin-top:4px"><b>Diagnosis:</b> ${esc(res.diagnosis)}</div>` : ''}
+        ${res.fix_proposal ? `<div style="margin-top:6px">💡 <b>Proposed Fix #F${res.fix_proposal.id}:</b> ${esc(res.fix_proposal.fix_summary)}</div>` : ''}
+        <details style="margin-top:8px">
+          <summary>Replay details &amp; LLM CoT</summary>
+          ${res.replay?.error ? `<pre class="wrap" style="color:#fca5a5">${esc(res.replay.error)}</pre>` : ''}
+          ${res.replay?.actions?.length ? `<pre class="wrap">${esc(JSON.stringify(res.replay.actions, null, 2))}</pre>` : '<p class="muted">No actions taken during replay.</p>'}
+          ${res.replay?.logs ? `<pre class="wrap">${esc(res.replay.logs)}</pre>` : ''}
+          ${res.reasoning ? `<pre class="wrap" style="color:#cbd5e1">${esc(res.reasoning)}</pre>` : ''}
+        </details>
+      </div>
+    `;
+    if (res.fix_proposal) {
+      showToast(`Self-check found ${res.verdict} and queued Fix #F${res.fix_proposal.id}!`, 'warn');
+      refreshAll();
+    } else {
+      loadTraces();
+    }
+  } catch (e) {
+    out.innerHTML = `<div class="banner err">❌ ${esc(e.message)}</div>`;
+  } finally {
+    stopLiveTracePoll();
+    if (btn) { btn.disabled = false; btn.textContent = '🔍 Run Self-Check'; }
+  }
 }
 
 async function runScript(id, dry) {
@@ -733,15 +1646,15 @@ async function runScript(id, dry) {
     document.getElementById('runOutputBox').innerHTML = `
       <div class="banner ${res.ok ? 'ok' : 'err'}">
         <b>${dry ? '[DRY-RUN]' : '[LIVE]'} ${res.ok ? 'Succeeded' : 'Failed'} (${res.duration_ms}ms)</b>
-        ${res.error ? `<pre>${esc(res.error)}</pre>` : ''}
-        ${res.logs ? `<pre>${esc(res.logs)}</pre>` : ''}
-        ${res.actions?.length ? `<pre>${esc(JSON.stringify(res.actions, null, 2))}</pre>` : ''}
+        ${res.error ? `<pre class="wrap">${esc(res.error)}</pre>` : ''}
+        ${res.logs ? `<pre class="wrap">${esc(res.logs)}</pre>` : ''}
+        ${res.actions?.length ? `<pre class="wrap">${esc(JSON.stringify(res.actions, null, 2))}</pre>` : ''}
       </div>`;
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
 }
 async function approveScript(id) {
-  try { await api(`/api/scripts/${id}/approve`, { method: 'POST' }); showToast(`Script #${id} approved!`, 'ok'); refreshAll(); }
+  try { await api(`/api/scripts/${id}/approve`, { method: 'POST' }); showToast(`Script #${id} approved & active!`, 'ok'); refreshAll(); }
   catch (e) { showToast(esc(e.message), 'err'); }
 }
 async function pauseScript(id) {
@@ -758,13 +1671,24 @@ async function deleteScript(id) {
   } catch (e) { showToast(esc(e.message), 'err'); }
 }
 async function reviseScript(id) {
-  const instruction = document.getElementById('reviseInput').value.trim();
+  const instruction = document.getElementById('reviseInput')?.value.trim();
+  const llmOverride = document.getElementById('reviseLlmOverride')?.value || null;
   if (!instruction) return;
+  const btn = document.getElementById('btnRevise');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Revising…'; }
+  startLiveTracePoll(`Revising #${id}…`);
   try {
-    const res = await api(`/api/scripts/${id}/revise`, { method: 'POST', body: JSON.stringify({ instruction }) });
+    const res = await api(`/api/scripts/${id}/revise`, {
+      method: 'POST',
+      body: JSON.stringify({ instruction, llm_override: llmOverride }),
+    });
     showToast(`Revised to v${res.script.version} (draft).`, 'ok');
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
+  finally {
+    stopLiveTracePoll();
+    if (btn) { btn.disabled = false; btn.textContent = '✨ Revise'; }
+  }
 }
 async function saveManual(id) {
   const item = state.scripts.find(x => x.script.id === id);
@@ -789,25 +1713,127 @@ async function saveManual(id) {
 async function rollbackScript(id, ver) {
   try {
     const s = await api(`/api/scripts/${id}/rollback`, { method: 'POST', body: JSON.stringify({ version: ver }) });
-    showToast(`Rolled back to v${ver} -> saved as v${s.version} (draft).`, 'ok');
+    showToast(`Rolled back to v${ver} → saved as v${s.version} (draft).`, 'ok');
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+// ── Ask (Questioning Mode) ──
+
+function renderAskSelector() {
+  const sel = document.getElementById('askScriptSelect');
+  if (!sel) return;
+  const prev = sel.value;
+  sel.innerHTML = '<option value="">None — general / chats &amp; channels / all scripts</option>' +
+    state.scripts.map(x => `<option value="${x.script.id}">#${x.script.id} ${esc(x.script.name)} (${esc(x.script.status)})</option>`).join('');
+  if (prev) sel.value = prev;
+}
+
+function useQuickAsk(q) {
+  document.getElementById('askQuestion').value = q;
+  submitAsk();
+}
+
+function clearAskThread() {
+  state.askHistory = [];
+  renderAskThread();
+}
+
+function renderAskThread() {
+  const box = document.getElementById('askThread');
+  if (!state.askHistory.length) {
+    box.innerHTML = '<p class="muted">Ask a question on the left to get a plain-language answer grounded in your script metadata, scope locks, code, and SandboxDB state.</p>';
+    return;
+  }
+  box.innerHTML = state.askHistory.map(item => `
+    <div class="ask-item">
+      <div class="row between" style="margin-bottom:6px">
+        <div class="ask-q">❓ ${esc(item.question)}</div>
+        ${item.focused_script_ids?.length
+          ? `<div class="row">${item.focused_script_ids.map(id => `<span class="pill info" style="cursor:pointer" onclick="openScript(${id})">#${id}</span>`).join('')}</div>`
+          : ''}
+      </div>
+      ${item.pending
+        ? `<div class="muted">⏳ Querying live read-only Telegram API &amp; scripts…</div>`
+        : item.error
+          ? `<div class="banner err" style="margin:0">❌ ${esc(item.error)}</div>`
+          : `${item.tool_calls?.length
+               ? `<div class="row" style="margin-bottom:8px;gap:5px">${item.tool_calls.map(tc => `<span class="pill purple">🔧 ${esc(tc.tool)} (${tc.duration_ms}ms)</span>`).join('')}</div>`
+               : ''}
+             <div class="ask-a">${esc(item.answer)}</div>
+             ${(item.reasoning || item.tool_calls?.length)
+               ? `<details style="margin-top:8px"><summary>🧠 Reasoning &amp; Read-Only Tool Calls</summary>
+                    ${item.tool_calls?.length ? `<pre class="wrap">${esc(item.tool_calls.map(tc => `${tc.tool}(${tc.args_summary}) [${tc.duration_ms}ms] -> ${tc.result_summary}`).join('\n'))}</pre>` : ''}
+                    ${item.reasoning ? `<pre class="wrap" style="color:#cbd5e1">${esc(item.reasoning)}</pre>` : ''}
+                  </details>`
+               : ''}`}
+    </div>
+  `).join('');
+  box.scrollTop = box.scrollHeight;
+}
+
+async function submitAsk() {
+  const question = document.getElementById('askQuestion')?.value.trim();
+  const scriptVal = document.getElementById('askScriptSelect')?.value;
+  if (!question) return showToast('Enter a question first.', 'warn');
+
+  const btn = document.getElementById('btnAsk');
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Thinking…'; }
+
+  const entry = {
+    question,
+    focused_script_ids: scriptVal ? [Number(scriptVal)] : [],
+    pending: true,
+    answer: '',
+    reasoning: '',
+    error: null,
+  };
+  state.askHistory.push(entry);
+  renderAskThread();
+  document.getElementById('askQuestion').value = '';
+  startLiveTracePoll('Answering question…');
+
+  try {
+    const res = await api('/api/ask', {
+      method: 'POST',
+      body: JSON.stringify({
+        script_id: scriptVal ? Number(scriptVal) : null,
+        question,
+      }),
+    });
+    entry.pending = false;
+    entry.answer = res.answer;
+    entry.reasoning = res.reasoning || '';
+    entry.tool_calls = res.tool_calls || [];
+    entry.focused_script_ids = res.focused_script_ids || [];
+    renderAskThread();
+  } catch (e) {
+    entry.pending = false;
+    entry.error = e.message;
+    renderAskThread();
+  } finally {
+    stopLiveTracePoll();
+    if (btn) { btn.disabled = false; btn.textContent = '💬 Ask Question'; }
+  }
 }
 
 // ── Fix Inbox ──
 
 function renderFixes() {
   const box = document.getElementById('fixesList');
-  if (!state.fixes.length) { box.innerHTML = '<p class="muted">No runtime error fix proposals.</p>'; return; }
+  if (!state.fixes.length) { box.innerHTML = '<p class="muted">No fix proposals yet.</p>'; return; }
   box.innerHTML = state.fixes.map(f => {
     const cls = f.status === 'accepted' ? 'ok' : f.status === 'dismissed' ? '' : 'err';
     return `
-      <div class="card" style="background:var(--panel-2)">
-        <div class="row" style="justify-content:space-between">
-          <div><b>Fix #F${f.id}</b> · Script <b>#${f.script_id}</b> (v${f.from_version} → v${f.from_version + 1})</div>
+      <div class="card sub">
+        <div class="row between">
+          <div>
+            <b>Fix #F${f.id}</b> · Script <b style="cursor:pointer;color:var(--info)" onclick="openScript(${f.script_id})">#${f.script_id}</b>
+            <span class="muted">(v${f.from_version} → v${f.from_version + 1})</span>
+          </div>
           <span class="pill ${cls}">${esc(f.status)}</span>
         </div>
-        <div style="margin-top:6px"><b>Error:</b> <code>${esc(f.error_summary)}</code></div>
+        <div style="margin-top:6px"><b>Error / Check:</b> <code>${esc(f.error_summary)}</code></div>
         <div style="margin-top:4px"><b>Diagnosis:</b> ${esc(f.diagnosis_text)}</div>
         <div style="margin-top:4px"><b>Proposed fix:</b> ${esc(f.fix_summary)}</div>
         <details>
@@ -816,11 +1842,11 @@ function renderFixes() {
           <pre>${esc(f.proposed_code)}</pre>
         </details>
         ${f.status === 'pending' ? `
-          <div class="row" style="margin-top:10px">
-            <input id="steerfix-${f.id}" placeholder="Optional hint to steer this fix…" style="flex:1" />
-            <button onclick="steerFix(${f.id})">✏️ Steer Fix</button>
+          <div class="row stretch mobile-stack" style="margin-top:10px">
+            <input id="steerfix-${f.id}" placeholder="Optional hint to steer this fix…" />
+            <button id="steerFixBtn-${f.id}" onclick="steerFix(${f.id})">✏️ Steer Fix</button>
           </div>
-          <div class="row" style="margin-top:8px">
+          <div class="row mobile-stack" style="margin-top:8px">
             <button class="ok" id="acceptFixBtn-${f.id}" onclick="acceptFix(${f.id})">✅ Accept, Test &amp; Save v${f.from_version + 1}</button>
             <button class="danger" onclick="dismissFix(${f.id})">✕ Dismiss</button>
           </div>
@@ -832,23 +1858,36 @@ function renderFixes() {
 
 async function acceptFix(id) {
   const btn = document.getElementById('acceptFixBtn-' + id);
-  if (btn) { btn.disabled = true; btn.textContent = 'Testing & Applying…'; }
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Testing & Applying…'; }
+  startLiveTracePoll(`Applying Fix #F${id}…`);
   try {
     const res = await api(`/api/fixes/${id}/accept`, { method: 'POST' });
     showToast(`Fix #F${id} tested & applied as v${res.script.version}!`, 'ok');
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
-  finally { if (btn) { btn.disabled = false; btn.textContent = '✅ Accept, Test & Save'; } }
+  finally {
+    stopLiveTracePoll();
+    if (btn) { btn.disabled = false; btn.textContent = '✅ Accept, Test & Save'; }
+  }
 }
+
 async function steerFix(id) {
   const feedback = document.getElementById('steerfix-' + id)?.value.trim();
   if (!feedback) return;
+  const btn = document.getElementById('steerFixBtn-' + id);
+  if (btn) { btn.disabled = true; btn.textContent = '⏳ Steering…'; }
+  startLiveTracePoll(`Steering Fix #F${id}…`);
   try {
     await api(`/api/fixes/${id}/steer`, { method: 'POST', body: JSON.stringify({ feedback }) });
     showToast(`Fix #F${id} refined.`, 'ok');
     refreshAll();
   } catch (e) { showToast(esc(e.message), 'err'); }
+  finally {
+    stopLiveTracePoll();
+    if (btn) { btn.disabled = false; btn.textContent = '✏️ Steer Fix'; }
+  }
 }
+
 async function dismissFix(id) {
   try {
     await api(`/api/fixes/${id}/dismiss`, { method: 'POST' });
@@ -857,7 +1896,7 @@ async function dismissFix(id) {
   } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
-// ── Sandbox DB Explorer & Errors ──
+// ── Sandbox DB, KV & System Errors ──
 
 function renderDbSelector() {
   const sel = document.getElementById('dbScriptSelect');
@@ -868,26 +1907,60 @@ function renderDbSelector() {
   if (prev) sel.value = prev;
 }
 
-async function loadSandboxDb() {
+async function loadSandboxDbAndKv() {
   const id = document.getElementById('dbScriptSelect').value;
   if (!id) {
     document.getElementById('dbStatsBox').innerHTML = '<p class="muted">No script selected.</p>';
+    document.getElementById('kvListBox').innerHTML = '<p class="muted">No script selected.</p>';
     return;
   }
+  await Promise.all([loadSandboxDb(id), loadScriptKv(id)]);
+}
+
+async function loadSandboxDb(id) {
   try {
     const st = await api(`/api/scripts/${id}/db`);
     const kb = (st.size_bytes / 1024).toFixed(1);
     const maxMb = (st.max_bytes / (1024 * 1024)).toFixed(0);
     document.getElementById('dbStatsBox').innerHTML =
-      `<span class="pill info">Size: ${kb} KB / ${maxMb} MB</span> <span class="pill">${st.tables.length} table(s)</span>`;
+      `<div class="row"><span class="pill info">Size: ${kb} KB / ${maxMb} MB</span> <span class="pill">${st.tables.length} table(s)</span></div>`;
     document.getElementById('dbTablesList').innerHTML = st.tables.length
       ? st.tables.map(t => `
           <div class="list-item" onclick="previewTable('${esc(t.name)}')">
             <b>${esc(t.name)}</b> <span class="muted">(${t.row_count} rows)</span>
-            <div class="muted" style="font-family:var(--mono);font-size:11px">${esc(t.sql)}</div>
+            <div class="muted" style="font-family:var(--mono);font-size:11px;overflow-wrap:anywhere">${esc(t.sql)}</div>
           </div>
         `).join('')
       : '<p class="muted">No SQLite tables created yet for this script.</p>';
+  } catch (e) { showToast(esc(e.message), 'err'); }
+}
+
+async function loadScriptKv(id) {
+  const box = document.getElementById('kvListBox');
+  try {
+    const rows = await api(`/api/scripts/${id}/kv`);
+    if (!rows.length) {
+      box.innerHTML = '<p class="muted" style="margin:0">No KV keys stored for this script.</p>';
+      return;
+    }
+    box.innerHTML = rows.map(r => `
+      <div class="check-row">
+        <div style="min-width:0;flex:1">
+          <code>${esc(r.key)}</code>
+          <div class="muted" style="font-family:var(--mono);overflow-wrap:anywhere">${esc(r.value_json)}</div>
+        </div>
+        <button class="sm danger" onclick="deleteKvKey(${id}, '${encodeURIComponent(r.key)}')">✕</button>
+      </div>
+    `).join('');
+  } catch (e) {
+    box.innerHTML = `<p class="muted">${esc(e.message)}</p>`;
+  }
+}
+
+async function deleteKvKey(scriptId, encodedKey) {
+  try {
+    await api(`/api/scripts/${scriptId}/kv/${encodedKey}`, { method: 'DELETE' });
+    loadScriptKv(scriptId);
   } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
@@ -909,10 +1982,12 @@ async function runSandboxQuery() {
     }
     const cols = Object.keys(rows[0]);
     document.getElementById('dbQueryOut').innerHTML = `
-      <table>
-        <thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
-        <tbody>${rows.map(r => `<tr>${cols.map(c => `<td>${esc(typeof r[c] === 'object' ? JSON.stringify(r[c]) : r[c])}</td>`).join('')}</tr>`).join('')}</tbody>
-      </table>`;
+      <div class="table-wrap">
+        <table>
+          <thead><tr>${cols.map(c => `<th>${esc(c)}</th>`).join('')}</tr></thead>
+          <tbody>${rows.map(r => `<tr>${cols.map(c => `<td>${esc(typeof r[c] === 'object' ? JSON.stringify(r[c]) : r[c])}</td>`).join('')}</tr>`).join('')}</tbody>
+        </table>
+      </div>`;
   } catch (e) {
     document.getElementById('dbQueryOut').innerHTML = `<div class="banner err">${esc(e.message)}</div>`;
   }
@@ -924,7 +1999,7 @@ async function resetSandboxDb() {
   try {
     await api(`/api/scripts/${id}/db/reset`, { method: 'POST' });
     showToast(`Sandbox DB for script #${id} reset.`, 'warn');
-    loadSandboxDb();
+    loadSandboxDbAndKv();
   } catch (e) { showToast(esc(e.message), 'err'); }
 }
 
@@ -941,6 +2016,14 @@ async function clearErrors() {
   try { await api('/api/admin/errors/clear', { method: 'POST' }); loadErrors(); }
   catch (e) { showToast(esc(e.message), 'err'); }
 }
+
+// Allow Ctrl+Enter / Cmd+Enter to submit in Ask textarea
+document.getElementById('askQuestion')?.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    submitAsk();
+  }
+});
 
 refreshAll();
 </script>

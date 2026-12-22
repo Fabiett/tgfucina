@@ -48,6 +48,66 @@ struct AnthropicUsage {
     output_tokens: u64,
 }
 
+#[derive(Deserialize)]
+struct AnthropicModelsList {
+    #[serde(default)]
+    data: Vec<AnthropicModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct AnthropicModelEntry {
+    id: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+fn clean_anthropic_base(base_url: &str) -> &str {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed)
+}
+
+/// Queries Anthropic's `GET /v1/models` endpoint to find the newest model ID in the
+/// requested family (`"opus"`, `"sonnet"`, or `"haiku"`). Returns `None` if unreachable.
+pub async fn discover_latest_model(
+    http: &Client,
+    base_url: &str,
+    api_key: &str,
+    family: &str,
+) -> Option<String> {
+    let clean = clean_anthropic_base(base_url);
+    let url = format!("{clean}/v1/models");
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        http.get(&url)
+            .header("x-api-key", api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let parsed: AnthropicModelsList = resp.json().await.ok()?;
+    let prefix = format!("claude-{}-", family.to_lowercase());
+    let mut matches: Vec<AnthropicModelEntry> = parsed
+        .data
+        .into_iter()
+        .filter(|m| m.id.to_lowercase().starts_with(&prefix))
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+    // Prefer newest created_at, tie-breaking by descending model ID
+    matches.sort_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    matches.into_iter().next().map(|m| m.id)
+}
+
 pub async fn complete(
     http: &Client,
     base_url: &str,
@@ -55,7 +115,8 @@ pub async fn complete(
     model: &str,
     req: &LlmRequest,
 ) -> Result<LlmResponse, LlmError> {
-    let url = format!("{base_url}/v1/messages");
+    let clean = clean_anthropic_base(base_url);
+    let url = format!("{clean}/v1/messages");
 
     let messages = req
         .messages

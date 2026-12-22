@@ -50,6 +50,12 @@ pub struct Config {
     pub llm_api_key: SecretString,
     pub llm_base_url: Option<String>,
     pub llm_reasoning_effort: Option<String>,
+    /// Optional secondary Anthropic configuration used ONLY when explicitly requested in a prompt or UI override.
+    pub anthropic_api_key: Option<SecretString>,
+    pub anthropic_model: String,
+    pub anthropic_sonnet_model: Option<String>,
+    pub anthropic_haiku_model: Option<String>,
+    pub anthropic_base_url: Option<String>,
     pub dashboard_bind: SocketAddr,
     pub dashboard_public_url: Option<String>,
     pub admin_user_ids: Vec<i64>,
@@ -154,6 +160,29 @@ impl Config {
             Err(_) => default_reasoning_effort_for_provider(&llm_provider),
         };
 
+        let anthropic_api_key = std::env::var("ANTHROPIC_API_KEY")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(SecretString::new);
+        let anthropic_model = std::env::var("ANTHROPIC_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "opus-latest".to_string());
+        let anthropic_sonnet_model = std::env::var("ANTHROPIC_SONNET_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let anthropic_haiku_model = std::env::var("ANTHROPIC_HAIKU_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let anthropic_base_url = std::env::var("ANTHROPIC_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
         let dashboard_bind_str =
             std::env::var("DASHBOARD_BIND").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
         let dashboard_bind: SocketAddr = dashboard_bind_str
@@ -208,6 +237,11 @@ impl Config {
             llm_api_key: SecretString::new(llm_api_key),
             llm_base_url,
             llm_reasoning_effort,
+            anthropic_api_key,
+            anthropic_model,
+            anthropic_sonnet_model,
+            anthropic_haiku_model,
+            anthropic_base_url,
             dashboard_bind,
             dashboard_public_url,
             admin_user_ids,
@@ -239,6 +273,11 @@ impl Config {
             llm_api_key: SecretString::new("test-key".to_string()),
             llm_base_url: None,
             llm_reasoning_effort: None,
+            anthropic_api_key: None,
+            anthropic_model: "opus-latest".to_string(),
+            anthropic_sonnet_model: None,
+            anthropic_haiku_model: None,
+            anthropic_base_url: None,
             dashboard_bind: "127.0.0.1:0".parse().unwrap(),
             dashboard_public_url: None,
             admin_user_ids: vec![],

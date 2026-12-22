@@ -9,7 +9,7 @@ use tgfucina::commands;
 use tgfucina::config::{Config, LogFormat};
 use tgfucina::dashboard::{self, DashboardState};
 use tgfucina::db::Db;
-use tgfucina::llm::LlmClient;
+use tgfucina::llm::{AnthropicOverrideConfig, LlmClient};
 use tgfucina::runner::Runner;
 use tgfucina::scheduler;
 use tgfucina::tg::{convert_grammers_message, AuthManager, FileSession, GrammersGateway, TgGateway};
@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
     let cli_login_mode = std::env::args().nth(1).as_deref() == Some("login");
 
     let db = Db::connect(&config.database_url).await?;
-    let llm = LlmClient::new(
+    let mut llm = LlmClient::new(
         &config.llm_provider,
         config.llm_model.clone(),
         config.llm_api_key.expose().to_string(),
@@ -34,6 +34,20 @@ async fn main() -> Result<()> {
     )
     .context("Failed to initialize LLM client")?
     .with_reasoning_effort(config.llm_reasoning_effort.clone());
+
+    if let Some(ref ant_key) = config.anthropic_api_key {
+        llm = llm.with_anthropic_override(AnthropicOverrideConfig::new(
+            ant_key.expose().to_string(),
+            config.anthropic_model.clone(),
+            config.anthropic_sonnet_model.clone(),
+            config.anthropic_haiku_model.clone(),
+            config.anthropic_base_url.clone(),
+        ));
+        tracing::info!(
+            anthropic_default_model = %config.anthropic_model,
+            "Secondary Anthropic override enabled (used only on explicit prompt/UI request)"
+        );
+    }
 
     if !llm.has_api_key() {
         tracing::warn!(

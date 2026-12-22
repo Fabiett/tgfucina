@@ -33,6 +33,9 @@ pub fn build_router(state: Arc<DashboardState>) -> Router {
         .route("/api/proposals/{id}/steer", post(api::steer_proposal))
         .route("/api/proposals/{id}/confirm", post(api::confirm_proposal))
         .route("/api/proposals/{id}/deny", post(api::deny_proposal))
+        .route("/api/proposals/{id}/context/fetch", post(api::fetch_proposal_context))
+        .route("/api/proposals/{id}/context/approve", post(api::approve_proposal_context_api))
+        .route("/api/proposals/{id}/context/deny", post(api::deny_proposal_context_api))
         .route("/api/fixes", get(api::list_fixes))
         .route("/api/fixes/{id}/accept", post(api::accept_fix))
         .route("/api/fixes/{id}/steer", post(api::steer_fix))
@@ -46,6 +49,11 @@ pub fn build_router(state: Arc<DashboardState>) -> Router {
                 .delete(api::delete_script),
         )
         .route("/api/scripts/{id}/revise", post(api::revise_script))
+        .route("/api/scripts/{id}/import", post(api::import_script))
+        .route(
+            "/api/scripts/{id}/scopes/{scope_id}",
+            delete(api::delete_script_scope),
+        )
         .route("/api/scripts/{id}/revisions", get(api::list_script_revisions))
         .route("/api/scripts/{id}/rollback", post(api::rollback_script))
         .route("/api/scripts/{id}/approve", post(api::approve_script))
@@ -180,6 +188,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
 
         let res = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -191,5 +200,65 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(tg.state.lock().await.sent_actions.len(), 1);
+
+        // Import script in SHARED mode attaches channel to the SAME script & sandbox
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/scripts/{}/import", script.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"chat_id":-100777,"thread_id":12,"mode":"shared"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["mode"], "shared");
+        assert_eq!(json["script"]["id"], script.id);
+        assert_eq!(json["scopes"].as_array().unwrap().len(), 2);
+        let extra_scope_id = json["scopes"][1]["id"].as_i64().unwrap();
+
+        // Detach the extra shared scope
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/scripts/{}/scopes/{}", script.id, extra_scope_id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Import script in default CLONE mode creates a fresh draft instance locked to another channel
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/scripts/{}/import", script.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"chat_id":-100888,"thread_id":null,"name":"hello-other-channel"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["mode"], "clone");
+        assert_eq!(json["script"]["chat_id"], -100888);
+        assert_eq!(json["script"]["status"], "draft");
+        assert_eq!(json["script"]["name"], "hello-other-channel");
+        assert_eq!(json["source_script_id"], script.id);
     }
 }

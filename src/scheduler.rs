@@ -1,5 +1,6 @@
 use crate::runner::Runner;
 use crate::sandbox::EntryPoint;
+use crate::tg::ScriptScope;
 use chrono::Utc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -38,12 +39,47 @@ pub async fn run_due_jobs(runner: &Arc<Runner>) -> anyhow::Result<usize> {
     let due = runner.db.list_due_cron_scripts(&now).await?;
     let count = due.len();
     for script in due {
-        tracing::info!(script_id = script.id, name = %script.name, "Triggering scheduled cron script");
-        if let Err(err) = runner
-            .execute_and_record(&script, EntryPoint::OnSchedule, "cron", None, false)
+        let scopes = runner
+            .db
+            .list_script_scopes(script.id)
             .await
-        {
-            tracing::warn!(script_id = script.id, error = %err, "Scheduled cron execution failed");
+            .unwrap_or_default();
+        let target_scopes: Vec<ScriptScope> = if scopes.is_empty() {
+            vec![ScriptScope {
+                chat_id: script.chat_id,
+                thread_id: script.thread_id,
+            }]
+        } else {
+            scopes
+                .into_iter()
+                .map(|sc| ScriptScope {
+                    chat_id: sc.chat_id,
+                    thread_id: sc.thread_id,
+                })
+                .collect()
+        };
+
+        for scope in target_scopes {
+            tracing::info!(
+                script_id = script.id,
+                name = %script.name,
+                chat_id = scope.chat_id,
+                thread_id = ?scope.thread_id,
+                "Triggering scheduled cron script"
+            );
+            if let Err(err) = runner
+                .execute_and_record_in_scope(
+                    &script,
+                    EntryPoint::OnSchedule,
+                    "cron",
+                    None,
+                    false,
+                    Some(scope),
+                )
+                .await
+            {
+                tracing::warn!(script_id = script.id, error = %err, "Scheduled cron execution failed");
+            }
         }
     }
     Ok(count)

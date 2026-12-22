@@ -290,8 +290,8 @@ pub struct ScriptContextPayload {
     pub message: Option<TgMessage>,
 }
 
-/// Executes a script in a fresh, isolated QuickJS runtime with strict resource,
-/// capability, scope, write-budget, and LLM-budget enforcement.
+/// Executes a script in a fresh, isolated QuickJS runtime locked to the script's
+/// primary `(chat_id, thread_id)` scope.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_script(
     script: &ScriptRow,
@@ -302,6 +302,37 @@ pub async fn execute_script(
     db: Db,
     tg: Arc<dyn TgGateway>,
     llm: LlmClient,
+) -> ExecutionResult {
+    execute_script_in_scope(
+        script,
+        entry,
+        incoming_message,
+        dry_run,
+        limits,
+        db,
+        tg,
+        llm,
+        None,
+    )
+    .await
+}
+
+/// Executes a script in a fresh, isolated QuickJS runtime with strict resource,
+/// capability, scope, write-budget, and LLM-budget enforcement. When `scope_override`
+/// is provided (e.g., for a shared-sandbox script attached to multiple chats/topics),
+/// `ctx.chat_id`/`ctx.thread_id` and all `tg.*` calls lock to that approved scope while
+/// `db.*` and `kv.*` remain bound to `script.id`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_script_in_scope(
+    script: &ScriptRow,
+    entry: EntryPoint,
+    incoming_message: Option<TgMessage>,
+    dry_run: bool,
+    limits: SandboxLimits,
+    db: Db,
+    tg: Arc<dyn TgGateway>,
+    llm: LlmClient,
+    scope_override: Option<ScriptScope>,
 ) -> ExecutionResult {
     let started = Instant::now();
     let caps = match parse_capabilities(&script.capabilities()) {
@@ -320,10 +351,12 @@ pub async fn execute_script(
         }
     };
 
-    let scope = ScriptScope {
+    let scope = scope_override.unwrap_or(ScriptScope {
         chat_id: script.chat_id,
         thread_id: script.thread_id,
-    };
+    });
+    let effective_chat_id = scope.chat_id;
+    let effective_thread_id = scope.thread_id;
 
     let shared = Arc::new(SharedRunState {
         script_id: script.id,
@@ -396,8 +429,8 @@ pub async fn execute_script(
     let ctx_payload = ScriptContextPayload {
         script_id: script.id,
         script_name: script.name.clone(),
-        chat_id: script.chat_id,
-        thread_id: script.thread_id,
+        chat_id: effective_chat_id,
+        thread_id: effective_thread_id,
         dry_run,
         now_iso: now.to_rfc3339(),
         now_unix: now.timestamp(),

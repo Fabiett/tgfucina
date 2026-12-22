@@ -63,14 +63,15 @@ Owner dot-commands work in **any group, forum topic, or Saved Messages** (non-ow
 | `.help` | Command reference |
 | `.new <idea>` | Create a natural-language proposal (auto-targets current group/topic; in Saved Messages pass `<chat_id>[:thread_id] <idea>`) |
 | `.steer [id] <changes>` | Refine a pending proposal (reply to proposal card or pass ID) |
-| `.ok [id]` / `.no [id]` | Confirm proposal (runs self-testing harness) or deny/discard it |
+| `.ok [id] [ctx]` / `.allowctx [id]` / `.denyctx [id]` / `.fetchctx [id] [chat] [query]` / `.no [id]` | Confirm/build proposal (optionally confirming locally-fetched relevant group messages before sharing with LLM) or cancel |
 | `.approve [id]` | Activate a verified draft script |
 | `.fix [id]` / `.steerfix [id] <hint>` / `.dismiss [id]` | Accept (tests & bumps version), refine, or dismiss a runtime error fix |
 | `.versions <id>` / `.rollback <id> <ver>` | View version history or roll back to a previous version |
 | `.revise <id> <changes>` | Revise a script via LLM + self-test harness (bumps version to `draft`) |
 | `.dryrun <id>` / `.run <id>` | Dry-run safely (simulated writes, isolated DB) or run live |
 | `.check [id] [expected]` | Reply to any message to replay & self-check Expected vs Actual behavior (auto-proposes `.fix` on mismatch) |
-| `.ask [id] <question>` (`.q`) | Ask natural-language questions about one or all scripts (scope, triggers, code, DB state — strictly read-only) |
+| `.ask [id] <question>` (`.q`) | Read-only Q&A with live Telegram API & SandboxDB tools (open model only; works with or without a target script) |
+| `.import <id> [clone\|shared] [chat_id[:thread_id]] [name]` | Clone (default, isolated SandboxDB) or share the same script & SandboxDB across another channel/topic (`.unimport` detaches) |
 | `.show <id>` / `.scripts` / `.pause <id>` / `.delete <id>` | Inspect, list, pause, or delete scripts |
 | `.chats [filter]` / `.topics [chat_id]` | Sync & list dialogs and Forum Topics |
 | `.logs <id>` / `.status` / `.errors` / `.restart` | Execution logs, health & graceful restart |

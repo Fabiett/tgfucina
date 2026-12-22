@@ -1,9 +1,11 @@
 use crate::db::{BuildTraceRow, FixProposalRow, ProposalRow, ScriptRow};
 use crate::format::{escape_html, is_branded_bot_message, truncate_chars};
 use crate::generator::{
-    accept_and_apply_fix_proposal, ask_about_scripts, create_script_proposal, implement_proposal,
+    accept_and_apply_fix_proposal, approve_proposal_context, ask_about_scripts,
+    create_script_proposal, deny_proposal_context, discover_relevant_group_samples_for_proposal,
+    implement_proposal, import_script_to_scope, parse_proposal_context_samples,
     revise_existing_script, self_check_script_on_message, steer_fix_proposal,
-    steer_script_proposal, AskResult, SelfCheckResult,
+    steer_script_proposal, AskResult, ImportMode, SelfCheckResult,
 };
 use crate::harness::HarnessReport;
 use crate::runner::Runner;
@@ -34,7 +36,11 @@ pub fn is_known_command(text: &str) -> bool {
             | ".new"
             | ".propose"
             | ".ok"
+            | ".ok+ctx"
             | ".confirm"
+            | ".allowctx"
+            | ".denyctx"
+            | ".fetchctx"
             | ".steer"
             | ".no"
             | ".deny"
@@ -47,6 +53,8 @@ pub fn is_known_command(text: &str) -> bool {
             | ".check"
             | ".ask"
             | ".q"
+            | ".import"
+            | ".unimport"
             | ".approve"
             | ".pause"
             | ".resume"
@@ -310,20 +318,45 @@ pub async fn handle_command(
                 Err(err) => progress.finish_error(runner, &err).await,
             }
         }
-        ".ok" | ".confirm" => {
+        ".ok" | ".ok+ctx" | ".confirm" => {
+            let allow_ctx = cmd == ".ok+ctx"
+                || args
+                    .split_whitespace()
+                    .any(|t| matches!(t.to_lowercase().as_str(), "ctx" | "+ctx" | "context" | "with-context"));
+            let clean_args: String = args
+                .split_whitespace()
+                .filter(|t| !matches!(t.to_lowercase().as_str(), "ctx" | "+ctx" | "context" | "with-context"))
+                .collect::<Vec<_>>()
+                .join(" ");
             let progress = ProgressMessage::start(
                 runner,
                 msg,
                 self_user_id,
-                "⏳ <b>Building &amp; self-testing script...</b> <i>(synthesizing JS + running harness)</i>",
+                if allow_ctx {
+                    "⏳ <b>Building &amp; self-testing script (with approved group context)...</b>"
+                } else {
+                    "⏳ <b>Building &amp; self-testing script...</b> <i>(synthesizing JS + running harness)</i>"
+                },
             )
             .await;
-            match handle_confirm_proposal(runner, msg, args).await {
+            match handle_confirm_proposal(runner, msg, &clean_args, allow_ctx).await {
                 Ok(reply) => {
                     progress.finish(runner, &reply).await?;
                 }
                 Err(err) => progress.finish_error(runner, &err).await,
             }
+        }
+        ".allowctx" => {
+            let reply = handle_allow_context(runner, msg, args).await?;
+            send_context_reply(runner, msg, self_user_id, &reply).await?;
+        }
+        ".denyctx" => {
+            let reply = handle_deny_context(runner, msg, args).await?;
+            send_context_reply(runner, msg, self_user_id, &reply).await?;
+        }
+        ".fetchctx" => {
+            let reply = handle_fetch_context(runner, msg, args).await?;
+            send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
         ".no" | ".deny" => {
             let reply = handle_deny_proposal(runner, msg, args).await?;
@@ -391,13 +424,13 @@ pub async fn handle_command(
         }
         ".ask" | ".q" => {
             if args.is_empty() {
-                bail!("Usage: .ask [script_id] <question> (e.g. .ask 1 where can this script run?)");
+                bail!("Usage: .ask [script_id] <question> (e.g. .ask what channel id is News? or .ask 1 where can this run?)");
             }
             let progress = ProgressMessage::start(
                 runner,
                 msg,
                 self_user_id,
-                "⏳ <b>Thinking...</b> <i>(inspecting scripts &amp; answering)</i>",
+                "⏳ <b>Thinking...</b> <i>(inspecting chats &amp; scripts)</i>",
             )
             .await;
             match handle_ask(runner, msg, self_user_id, args, replied_msg).await {
@@ -406,6 +439,14 @@ pub async fn handle_command(
                 }
                 Err(err) => progress.finish_error(runner, &err).await,
             }
+        }
+        ".import" => {
+            let reply = handle_import(runner, msg, self_user_id, args).await?;
+            send_context_reply(runner, msg, self_user_id, &reply).await?;
+        }
+        ".unimport" => {
+            let reply = handle_unimport(runner, msg, self_user_id, args).await?;
+            send_context_reply(runner, msg, self_user_id, &reply).await?;
         }
         ".approve" => {
             let reply = handle_approve(runner, msg, args).await?;
@@ -506,9 +547,11 @@ fn render_help(runner: &Arc<Runner>) -> String {
     format!(
         "<b>Commands (Groups, Topics &amp; Saved Messages)</b>\n\
         • <code>.new &lt;idea&gt;</code> — Propose a script in plain language (auto-targets current chat/topic &amp; reads replied-to message)\n\
-        • <code>.steer [id] &lt;changes&gt;</code> · <code>.ok [id]</code> · <code>.no [id]</code> — Refine, build+test, or cancel a proposal\n\
+        • <code>.steer [id] &lt;changes&gt;</code> · <code>.ok [id] [ctx]</code> · <code>.allowctx [id]</code> · <code>.denyctx [id]</code> · <code>.fetchctx [id] [chat] [query]</code> · <code>.no [id]</code> — Refine, confirm sharing relevant group messages, build+test, or cancel a proposal\n\
         • <code>.approve [id]</code> · <code>.dryrun &lt;id&gt;</code> · <code>.run &lt;id&gt;</code> · <code>.check [id] [expected]</code> — Activate, test, or self-check a replied-to message\n\
-        • <code>.ask [id] &lt;question&gt;</code> (or <code>.q</code>) — Ask natural-language questions about scripts (scope, triggers, code, DB)\n\
+        • <code>.ask [id] &lt;question&gt;</code> (or <code>.q</code>) — Read-only Q&amp;A with live Telegram API tools (open model only; works without a script)\n\
+        • <code>.import &lt;id&gt; [clone|shared] [chat_id[:thread_id]] [name]</code> · <code>.unimport &lt;id&gt; [chat_id[:thread_id]]</code> — Clone (default) or share sandbox across channels\n\
+        • Tip: mention <code>usa claude</code> / <code>@opus</code> / <code>@sonnet</code> in <code>.new</code>/<code>.revise</code>/<code>.check</code> to use Anthropic (default: open model)\n\
         • <code>.fix [id]</code> · <code>.steerfix [id] &lt;hint&gt;</code> · <code>.dismiss [id]</code> — Handle runtime error fixes (versioned)\n\
         • <code>.revise &lt;id&gt; &lt;changes&gt;</code> · <code>.versions &lt;id&gt;</code> · <code>.rollback &lt;id&gt; &lt;ver&gt;</code>\n\
         • <code>.scripts</code> · <code>.show &lt;id&gt;</code> · <code>.pause &lt;id&gt;</code> · <code>.delete &lt;id&gt;</code>\n\
@@ -528,9 +571,18 @@ async fn render_status(runner: &Arc<Runner>) -> Result<String> {
     let llm_stats = runner.db.llm_usage_summary().await?;
     let uptime = runner.started_at.elapsed().as_secs();
 
+    let anthropic_line = if runner.llm.has_anthropic_override() {
+        format!(
+            "\n• Anthropic override: <code>{}</code> (on prompt request; <code>.ask</code> stays open)",
+            escape_html(runner.llm.anthropic_default_model().unwrap_or("opus-latest"))
+        )
+    } else {
+        String::new()
+    };
+
     Ok(format!(
         "<b>Status (v{VERSION})</b>\n\
-        • Uptime: <b>{uptime}s</b> · LLM: <code>{}/{}</code>\n\
+        • Uptime: <b>{uptime}s</b> · Default LLM: <code>{}/{}</code>{anthropic_line}\n\
         • Scripts: <b>{active}</b> active · <b>{drafts}</b> draft · <b>{errored}</b> errored\n\
         • Pending: <b>{pending_props}</b> proposal(s) · <b>{pending_fixes}</b> error fix(es)\n\
         • LLM 24h: <b>{}</b> reqs / <b>{}</b> tok (in-script: <b>{}</b> calls)\n\
@@ -653,8 +705,22 @@ async fn handle_propose(
     )
     .await?;
 
-    let card = format_proposal_card(&res.proposal, &res.warnings, replied_msg.is_some(), &res.traces);
-    Ok((res.proposal, card))
+    // Discover relevant group messages strictly locally (never sent to LLM until user confirms!)
+    let proposal = match discover_relevant_group_samples_for_proposal(
+        &runner.db,
+        &runner.tg,
+        res.proposal.id,
+        None,
+        None,
+    )
+    .await
+    {
+        Ok((updated, _)) => updated,
+        Err(_) => res.proposal,
+    };
+
+    let card = format_proposal_card(&proposal, &res.warnings, replied_msg.is_some(), &res.traces);
+    Ok((proposal, card))
 }
 
 async fn resolve_proposal_id(
@@ -714,9 +780,13 @@ async fn handle_confirm_proposal(
     runner: &Arc<Runner>,
     msg: &TgMessage,
     args: &str,
+    allow_ctx: bool,
 ) -> Result<String> {
     let explicit_id = parse_optional_id(args)?;
     let proposal_id = resolve_proposal_id(runner, msg, explicit_id).await?;
+    if allow_ctx {
+        let _ = approve_proposal_context(&runner.db, proposal_id, None).await;
+    }
     let limits = runner.sandbox_limits(runner.config.script_job_timeout_secs);
     let built = implement_proposal(
         &runner.db,
@@ -736,6 +806,100 @@ async fn handle_confirm_proposal(
         Some(&built.harness),
         &built.traces,
         true,
+    ))
+}
+
+async fn handle_allow_context(runner: &Arc<Runner>, msg: &TgMessage, args: &str) -> Result<String> {
+    let explicit_id = parse_optional_id(args)?;
+    let proposal_id = resolve_proposal_id(runner, msg, explicit_id).await?;
+    let (_p, samples) = approve_proposal_context(&runner.db, proposal_id, None).await?;
+    Ok(format!(
+        "✅ <b>Confirmed!</b> <b>{}</b> relevant group message(s) approved for Proposal <b>#P{proposal_id}</b>.\n\
+        They will now be included when you run <code>.steer</code> or <code>.ok {proposal_id}</code>.",
+        samples.len()
+    ))
+}
+
+async fn handle_deny_context(runner: &Arc<Runner>, msg: &TgMessage, args: &str) -> Result<String> {
+    let explicit_id = parse_optional_id(args)?;
+    let proposal_id = resolve_proposal_id(runner, msg, explicit_id).await?;
+    let _ = deny_proposal_context(&runner.db, proposal_id).await?;
+    Ok(format!(
+        "🚫 Group sample messages cleared for Proposal <b>#P{proposal_id}</b> — they will NOT be sent to the LLM."
+    ))
+}
+
+async fn handle_fetch_context(runner: &Arc<Runner>, msg: &TgMessage, args: &str) -> Result<String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let mut idx = 0usize;
+    let explicit_id = tokens
+        .first()
+        .and_then(|t| parse_optional_id(t).ok().flatten());
+    if explicit_id.is_some() {
+        idx += 1;
+    }
+    let proposal_id = resolve_proposal_id(runner, msg, explicit_id).await?;
+
+    let extra_scope = if let Some(&tok) = tokens.get(idx) {
+        if let Ok((cid, tid)) = parse_scope_arg(tok) {
+            idx += 1;
+            Some(vec![ScriptScope {
+                chat_id: cid,
+                thread_id: tid,
+            }])
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let extra_query = if idx < tokens.len() {
+        Some(tokens[idx..].join(" "))
+    } else {
+        None
+    };
+
+    let (proposal, samples) = discover_relevant_group_samples_for_proposal(
+        &runner.db,
+        &runner.tg,
+        proposal_id,
+        extra_scope,
+        extra_query.as_deref(),
+    )
+    .await?;
+
+    if samples.is_empty() {
+        return Ok(format!(
+            "ℹ️ No matching non-forwarded group messages found for Proposal <b>#P{}</b>.",
+            proposal.id
+        ));
+    }
+
+    let preview: Vec<String> = samples
+        .iter()
+        .take(8)
+        .map(|s| {
+            format!(
+                "• [{} #{}] <b>{}</b>: {}",
+                escape_html(&truncate_chars(&s.chat_title, 28)),
+                s.msg_id,
+                escape_html(&truncate_chars(&s.sender_name, 24)),
+                escape_html(&truncate_chars(&s.text, 140))
+            )
+        })
+        .collect();
+
+    Ok(format!(
+        "🔒 <b>Fetched {} relevant group message(s) for Proposal #P{}</b> (<i>NOT sent to LLM yet</i>)\n\
+        <blockquote expandable>{}</blockquote>\n\
+        Confirm sharing with LLM: <code>.allowctx {}</code> or <code>.ok {} ctx</code> · Decline: <code>.denyctx {}</code>",
+        samples.len(),
+        proposal.id,
+        preview.join("\n"),
+        proposal.id,
+        proposal.id,
+        proposal.id,
     ))
 }
 
@@ -1140,20 +1304,10 @@ async fn resolve_script_for_check(
     } else {
         None
     };
-    let scripts = runner.db.list_scripts().await?;
-    let exact: Vec<ScriptRow> = scripts
-        .iter()
-        .filter(|s| s.chat_id == msg.chat_id && s.thread_id == tid)
-        .cloned()
-        .collect();
-    let candidates = if !exact.is_empty() {
-        exact
-    } else {
-        scripts
-            .into_iter()
-            .filter(|s| s.chat_id == msg.chat_id && s.thread_id.is_none())
-            .collect()
-    };
+    let candidates = runner
+        .db
+        .list_scripts_for_scope(msg.chat_id, tid)
+        .await?;
 
     match candidates.len() {
         1 => Ok(candidates.into_iter().next().unwrap()),
@@ -1291,6 +1445,7 @@ async fn handle_ask(
     let res = ask_about_scripts(
         &runner.db,
         &runner.llm,
+        Some(runner.tg.clone()),
         explicit_id,
         current_chat_id,
         current_thread_id,
@@ -1301,6 +1456,170 @@ async fn handle_ask(
     .await?;
 
     Ok(format_ask_reply(&res))
+}
+
+async fn handle_import(
+    runner: &Arc<Runner>,
+    msg: &TgMessage,
+    self_user_id: i64,
+    args: &str,
+) -> Result<String> {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    if tokens.is_empty() {
+        bail!(
+            "Usage: .import <script_id> [clone|shared] [chat_id[:thread_id]] [custom_name] (default mode: clone; omit target in a group/topic to import here)"
+        );
+    }
+    let source_id = parse_id_arg(
+        tokens[0],
+        ".import <script_id> [clone|shared] [chat_id[:thread_id]]",
+    )?;
+
+    let mut idx = 1usize;
+    let mode = if let Some(tok) = tokens.get(idx) {
+        match tok.to_lowercase().as_str() {
+            "shared" | "share" | "same" | "attach" | "condiviso" => {
+                idx += 1;
+                ImportMode::Shared
+            }
+            "clone" | "copy" | "isolated" | "copia" => {
+                idx += 1;
+                ImportMode::Clone
+            }
+            _ => ImportMode::Clone,
+        }
+    } else {
+        ImportMode::Clone
+    };
+
+    let is_saved = msg.chat_id == self_user_id;
+    let (target_chat_id, target_thread_id, custom_name) = match tokens.get(idx) {
+        Some(&tok) if parse_scope_arg(tok).is_ok() => {
+            let (cid, tid) = parse_scope_arg(tok)?;
+            (cid, tid, tokens.get(idx + 1).copied())
+        }
+        Some(&name_tok) if !is_saved => {
+            let tid = if msg.thread_id > 0 {
+                Some(msg.thread_id)
+            } else {
+                None
+            };
+            (msg.chat_id, tid, Some(name_tok))
+        }
+        None if !is_saved => {
+            let tid = if msg.thread_id > 0 {
+                Some(msg.thread_id)
+            } else {
+                None
+            };
+            (msg.chat_id, tid, None)
+        }
+        _ => {
+            bail!(
+                "In Saved Messages, specify the target channel/chat: .import {source_id} [clone|shared] <chat_id>[:thread_id]"
+            );
+        }
+    };
+
+    let res = import_script_to_scope(
+        &runner.db,
+        source_id,
+        target_chat_id,
+        target_thread_id,
+        mode,
+        custom_name,
+    )
+    .await?;
+
+    let scope_str = match target_thread_id {
+        Some(tid) => format!("{target_chat_id}:{tid}"),
+        None => format!("{target_chat_id} (all topics)"),
+    };
+
+    let mut out = match res.mode {
+        ImportMode::Shared => format!(
+            "🔗 <b>Attached Script #{} {}</b> (v{}, <code>{}</code>) — <b>shared sandbox</b>\n\
+            • Added scope: <code>{}</code> (<b>{}</b> total scope(s))\n\
+            • Shares the same SandboxDB, KV store, and code versions.\n\
+            Detach anytime with <code>.unimport {} {}</code>{}",
+            res.script.id,
+            escape_html(&res.script.name),
+            res.script.version,
+            escape_html(&res.script.status),
+            scope_str,
+            res.scopes.len(),
+            res.script.id,
+            match target_thread_id {
+                Some(tid) => format!("{target_chat_id}:{tid}"),
+                None => format!("{target_chat_id}"),
+            },
+            if res.script.status != "active" {
+                format!("\nNote: script is currently <code>{}</code> — run <code>.approve {}</code> to activate.", escape_html(&res.script.status), res.script.id)
+            } else {
+                String::new()
+            }
+        ),
+        ImportMode::Clone => format!(
+            "📥 <b>Cloned Script #{source_id} → #{} {}</b> (v{}, <code>{}</code>) — <b>isolated sandbox</b>\n\
+            • Scope: <code>{}</code> · Trigger: <code>{}</code>\n\
+            • Fresh isolated SandboxDB &amp; KV initialized.\n\
+            Next: <code>.approve {}</code> to activate · <code>.dryrun {}</code> · <code>.show {}</code>",
+            res.script.id,
+            escape_html(&res.script.name),
+            res.script.version,
+            escape_html(&res.script.status),
+            scope_str,
+            escape_html(&res.script.trigger_kind),
+            res.script.id,
+            res.script.id,
+            res.script.id,
+        ),
+    };
+    for w in res.warnings {
+        out.push_str(&format!("\n⚠️ <b>{}</b>", escape_html(&w)));
+    }
+    Ok(out)
+}
+
+async fn handle_unimport(
+    runner: &Arc<Runner>,
+    msg: &TgMessage,
+    self_user_id: i64,
+    args: &str,
+) -> Result<String> {
+    let mut parts = args.split_whitespace();
+    let Some(id_tok) = parts.next() else {
+        bail!("Usage: .unimport <script_id> [chat_id[:thread_id]]");
+    };
+    let script_id = parse_id_arg(id_tok, ".unimport <script_id> [chat_id[:thread_id]]")?;
+    let is_saved = msg.chat_id == self_user_id;
+
+    let (chat_id, thread_id) = match parts.next() {
+        Some(tok) => parse_scope_arg(tok)?,
+        None if !is_saved => {
+            let tid = if msg.thread_id > 0 {
+                Some(msg.thread_id)
+            } else {
+                None
+            };
+            (msg.chat_id, tid)
+        }
+        None => bail!("In Saved Messages, specify the scope to detach: .unimport {script_id} <chat_id>[:thread_id]"),
+    };
+
+    let removed = runner
+        .db
+        .remove_script_scope_by_target(script_id, chat_id, thread_id)
+        .await?;
+    if !removed {
+        bail!("Scope {chat_id}{:?} is not attached to script #{script_id}", thread_id);
+    }
+    let remaining = runner.db.list_script_scopes(script_id).await?.len();
+    Ok(format!(
+        "🔓 Detached scope <code>{}{}</code> from Script <b>#{script_id}</b> ({remaining} scope(s) remaining).",
+        chat_id,
+        thread_id.map(|t| format!(":{t}")).unwrap_or_default()
+    ))
 }
 
 pub fn format_ask_reply(res: &AskResult) -> String {
@@ -1321,10 +1640,27 @@ pub fn format_ask_reply(res: &AskResult) -> String {
         escape_html(&res.answer)
     );
 
+    let mut extra = Vec::new();
+    if !res.tool_calls.is_empty() {
+        let tools_str = res
+            .tool_calls
+            .iter()
+            .map(|t| format!("• <code>{}</code> ({}ms)", escape_html(&t.tool), t.duration_ms))
+            .collect::<Vec<_>>()
+            .join("\n");
+        extra.push(format!("<b>🔧 Read-only lookups:</b>\n{tools_str}"));
+    }
     if !res.reasoning.trim().is_empty() {
-        out.push_str(&format!(
-            "\n<blockquote expandable><b>🧠 Reasoning:</b>\n{}</blockquote>",
+        extra.push(format!(
+            "<b>🧠 Reasoning:</b>\n{}",
             escape_html(&truncate_chars(res.reasoning.trim(), 700))
+        ));
+    }
+
+    if !extra.is_empty() {
+        out.push_str(&format!(
+            "\n<blockquote expandable>{}</blockquote>",
+            extra.join("\n")
         ));
     }
     out
@@ -1526,10 +1862,42 @@ pub fn format_proposal_card(
     for w in warnings {
         out.push_str(&format!("\n⚠️ <b>{}</b>", escape_html(w)));
     }
-    out.push_str(&format!(
-        "\n\nReply: <code>.ok</code> to build &amp; test · <code>.steer &lt;changes&gt;</code> · <code>.no</code> (or <code>.ok {}</code>)",
-        proposal.id
-    ));
+
+    let samples = parse_proposal_context_samples(proposal);
+    if proposal.context_consent_status == "awaiting_confirmation" && !samples.is_empty() {
+        let preview: Vec<String> = samples
+            .iter()
+            .take(6)
+            .map(|s| {
+                format!(
+                    "• [{} #{}] <b>{}</b>: {}",
+                    escape_html(&truncate_chars(&s.chat_title, 24)),
+                    s.msg_id,
+                    escape_html(&truncate_chars(&s.sender_name, 20)),
+                    escape_html(&truncate_chars(&s.text, 110))
+                )
+            })
+            .collect();
+        out.push_str(&format!(
+            "\n\n🔒 <b>Found {} relevant group message(s)</b> (<i>NOT sent to LLM yet</i>)\n\
+            <blockquote expandable><b>Preview before sharing with LLM:</b>\n{}</blockquote>\n\
+            Reply: <code>.ok</code> (without group msgs) · <code>.ok ctx</code> (confirm &amp; build WITH them) · <code>.allowctx</code> · <code>.denyctx</code> · <code>.steer &lt;changes&gt;</code> · <code>.no</code>",
+            samples.len(),
+            preview.join("\n"),
+        ));
+    } else if proposal.context_consent_status == "approved" && !samples.is_empty() {
+        out.push_str(&format!(
+            "\n\n✅ <b>{} group sample message(s) approved for LLM</b>\n\
+            Reply: <code>.ok</code> to build &amp; test · <code>.steer &lt;changes&gt;</code> · <code>.denyctx</code> · <code>.no</code> (or <code>.ok {}</code>)",
+            samples.len(),
+            proposal.id
+        ));
+    } else {
+        out.push_str(&format!(
+            "\n\nReply: <code>.ok</code> to build &amp; test · <code>.steer &lt;changes&gt;</code> · <code>.fetchctx</code> · <code>.no</code> (or <code>.ok {}</code>)",
+            proposal.id
+        ));
+    }
     out
 }
 

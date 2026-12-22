@@ -72,6 +72,15 @@ impl ScriptRow {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct ScriptScopeRow {
+    pub id: i64,
+    pub script_id: i64,
+    pub chat_id: i64,
+    pub thread_id: Option<i64>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct ScriptRevisionRow {
     pub id: i64,
     pub script_id: i64,
@@ -98,6 +107,8 @@ pub struct ProposalRow {
     pub proposal_markdown: String,
     pub proposed_spec_json: Option<String>,
     pub script_id: Option<i64>,
+    pub pending_context_json: Option<String>,
+    pub context_consent_status: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -476,6 +487,20 @@ impl Db {
         .execute(&self.pool)
         .await?;
 
+        // Register the script's initial/origin scope in script_scopes
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO script_scopes (script_id, chat_id, thread_id, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+        )
+        .bind(id)
+        .bind(new.chat_id)
+        .bind(new.thread_id)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
         self.get_script(id)
             .await?
             .context("Newly inserted script missing")
@@ -507,12 +532,14 @@ impl Db {
     ) -> Result<Vec<ScriptRow>> {
         let rows = sqlx::query_as::<_, ScriptRow>(
             r#"
-            SELECT * FROM scripts
-            WHERE status = 'active'
-              AND chat_id = ?1
-              AND (thread_id IS NULL OR thread_id = ?2)
-              AND trigger_kind IN ('on_message', 'hybrid')
-            ORDER BY id ASC
+            SELECT DISTINCT s.*
+            FROM scripts s
+            INNER JOIN script_scopes sc ON sc.script_id = s.id
+            WHERE s.status = 'active'
+              AND sc.chat_id = ?1
+              AND (sc.thread_id IS NULL OR sc.thread_id = ?2)
+              AND s.trigger_kind IN ('on_message', 'hybrid')
+            ORDER BY s.id ASC
             "#,
         )
         .bind(chat_id)
@@ -520,6 +547,118 @@ impl Db {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    pub async fn list_script_scopes(&self, script_id: i64) -> Result<Vec<ScriptScopeRow>> {
+        let rows = sqlx::query_as::<_, ScriptScopeRow>(
+            "SELECT * FROM script_scopes WHERE script_id = ?1 ORDER BY id ASC",
+        )
+        .bind(script_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_scripts_for_scope(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<Vec<ScriptRow>> {
+        let rows = sqlx::query_as::<_, ScriptRow>(
+            r#"
+            SELECT DISTINCT s.*
+            FROM scripts s
+            INNER JOIN script_scopes sc ON sc.script_id = s.id
+            WHERE sc.chat_id = ?1
+              AND (sc.thread_id IS NULL OR (?2 IS NOT NULL AND sc.thread_id = ?2))
+            ORDER BY s.updated_at DESC, s.id DESC
+            "#,
+        )
+        .bind(chat_id)
+        .bind(thread_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn add_script_scope(
+        &self,
+        script_id: i64,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<ScriptScopeRow> {
+        let _ = self
+            .get_script(script_id)
+            .await?
+            .with_context(|| format!("Script #{script_id} not found"))?;
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO script_scopes (script_id, chat_id, thread_id, created_at)
+            VALUES (?1, ?2, ?3, ?4)
+            "#,
+        )
+        .bind(script_id)
+        .bind(chat_id)
+        .bind(thread_id)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+
+        let row = sqlx::query_as::<_, ScriptScopeRow>(
+            r#"
+            SELECT * FROM script_scopes
+            WHERE script_id = ?1
+              AND chat_id = ?2
+              AND COALESCE(thread_id, -1) = COALESCE(?3, -1)
+            LIMIT 1
+            "#,
+        )
+        .bind(script_id)
+        .bind(chat_id)
+        .bind(thread_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn remove_script_scope(&self, script_id: i64, scope_id: i64) -> Result<bool> {
+        let scopes = self.list_script_scopes(script_id).await?;
+        if scopes.len() <= 1 {
+            bail!("Cannot detach the last remaining scope of script #{script_id}; delete or pause the script instead");
+        }
+        let res = sqlx::query("DELETE FROM script_scopes WHERE id = ?1 AND script_id = ?2")
+            .bind(scope_id)
+            .bind(script_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn remove_script_scope_by_target(
+        &self,
+        script_id: i64,
+        chat_id: i64,
+        thread_id: Option<i64>,
+    ) -> Result<bool> {
+        let scopes = self.list_script_scopes(script_id).await?;
+        if scopes.len() <= 1 {
+            bail!("Cannot detach the last remaining scope of script #{script_id}; delete or pause the script instead");
+        }
+        let res = sqlx::query(
+            r#"
+            DELETE FROM script_scopes
+            WHERE script_id = ?1
+              AND chat_id = ?2
+              AND COALESCE(thread_id, -1) = COALESCE(?3, -1)
+            "#,
+        )
+        .bind(script_id)
+        .bind(chat_id)
+        .bind(thread_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() > 0)
     }
 
     pub async fn list_due_cron_scripts(&self, now_rfc3339: &str) -> Result<Vec<ScriptRow>> {
@@ -1127,6 +1266,31 @@ impl Db {
         self.get_proposal(id)
             .await?
             .context("Newly created proposal missing")
+    }
+
+    pub async fn set_proposal_context(
+        &self,
+        id: i64,
+        pending_context_json: Option<&str>,
+        consent_status: &str,
+    ) -> Result<ProposalRow> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE proposals
+            SET pending_context_json = ?1, context_consent_status = ?2, updated_at = ?3
+            WHERE id = ?4
+            "#,
+        )
+        .bind(pending_context_json)
+        .bind(consent_status)
+        .bind(&now)
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        self.get_proposal(id)
+            .await?
+            .with_context(|| format!("Proposal #{id} not found"))
     }
 
     pub async fn get_proposal(&self, id: i64) -> Result<Option<ProposalRow>> {

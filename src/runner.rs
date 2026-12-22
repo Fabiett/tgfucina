@@ -6,7 +6,7 @@ use crate::generator::{
 };
 use crate::llm::LlmClient;
 use crate::sandbox::capabilities::parse_capabilities;
-use crate::sandbox::{execute_script, validate_script, EntryPoint, ExecutionResult, SandboxLimits};
+use crate::sandbox::{execute_script_in_scope, validate_script, EntryPoint, ExecutionResult, SandboxLimits};
 use crate::tg::{ScriptScope, SendOpts, TgGateway, TgMessage};
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -89,9 +89,7 @@ impl Runner {
             .await
     }
 
-    /// Executes a script inside the QuickJS sandbox, records audit telemetry in `script_runs`,
-    /// updates error counters / circuit breaker, and on live errors diagnoses via LLM and
-    /// posts a concise expandable Error + Fix Proposal card into the script's chat/topic.
+    /// Executes a script inside the QuickJS sandbox locked to its primary scope.
     pub async fn execute_and_record(
         &self,
         script: &ScriptRow,
@@ -99,6 +97,30 @@ impl Runner {
         trigger_source: &str,
         incoming_msg: Option<TgMessage>,
         dry_run: bool,
+    ) -> Result<ExecutionResult> {
+        self.execute_and_record_in_scope(
+            script,
+            entry,
+            trigger_source,
+            incoming_msg,
+            dry_run,
+            None,
+        )
+        .await
+    }
+
+    /// Executes a script inside the QuickJS sandbox (optionally targeting an attached
+    /// shared-sandbox scope), records audit telemetry in `script_runs`, updates error
+    /// counters / circuit breaker, and on live errors posts an instant error card and
+    /// edits it in place once LLM diagnosis completes.
+    pub async fn execute_and_record_in_scope(
+        &self,
+        script: &ScriptRow,
+        entry: EntryPoint,
+        trigger_source: &str,
+        incoming_msg: Option<TgMessage>,
+        dry_run: bool,
+        scope_override: Option<ScriptScope>,
     ) -> Result<ExecutionResult> {
         let _permit = self
             .concurrency
@@ -113,8 +135,12 @@ impl Runner {
         };
 
         let limits = self.sandbox_limits(timeout_secs);
+        let effective_scope = scope_override.unwrap_or(ScriptScope {
+            chat_id: script.chat_id,
+            thread_id: script.thread_id,
+        });
 
-        let result = execute_script(
+        let result = execute_script_in_scope(
             script,
             entry,
             incoming_msg,
@@ -123,6 +149,7 @@ impl Runner {
             self.db.clone(),
             self.tg.clone(),
             self.llm.clone(),
+            Some(effective_scope.clone()),
         )
         .await;
 
@@ -183,7 +210,7 @@ impl Runner {
                         source: format!("script:{trigger_source}"),
                         error_code: Some("script_execution_failed".into()),
                         script_id: Some(script.id),
-                        chat_id: Some(script.chat_id),
+                        chat_id: Some(effective_scope.chat_id),
                         message: truncate_chars(&err_text, 600),
                     })
                     .await;
@@ -206,10 +233,7 @@ impl Runner {
                     paused_by_breaker,
                     consecutive,
                 );
-                let scope = ScriptScope {
-                    chat_id: script.chat_id,
-                    thread_id: script.thread_id,
-                };
+                let scope = effective_scope.clone();
                 let (mut sent_msg_id, used_saved_fallback) = match self
                     .tg
                     .send_message(
@@ -392,14 +416,23 @@ impl Runner {
 
             let runner = self.clone();
             let msg_clone = msg.clone();
+            let trigger_scope = ScriptScope {
+                chat_id: msg.chat_id,
+                thread_id: if msg.thread_id > 0 {
+                    Some(msg.thread_id)
+                } else {
+                    None
+                },
+            };
             tokio::spawn(async move {
                 if let Err(err) = runner
-                    .execute_and_record(
+                    .execute_and_record_in_scope(
                         &script,
                         EntryPoint::OnMessage,
                         "on_message",
                         Some(msg_clone),
                         false,
+                        Some(trigger_scope),
                     )
                     .await
                 {
@@ -675,5 +708,107 @@ mod tests {
             "forwarded messages must not trigger commands or scripts"
         );
         assert!(db.list_script_runs(script.id, 10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shared_sandbox_script_runs_and_shares_db_across_two_channels() {
+        let cfg = Config::test_default();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let tg = Arc::new(MockTgGateway::new());
+        let llm =
+            LlmClient::new("gemini", "gemini-2.5-flash".into(), "k".into(), None, false).unwrap();
+        let (tx, _rx) = watch::channel(None);
+        let runner = Runner::new(cfg.clone(), db.clone(), tg.clone(), llm, tx, Instant::now());
+
+        let code = r#"
+        async function onMessage(ctx) {
+            await db.exec("CREATE TABLE IF NOT EXISTS hits (chat_id INTEGER, text TEXT)");
+            await db.exec("INSERT INTO hits (chat_id, text) VALUES (?, ?)", [ctx.chat_id, ctx.message.text]);
+            const row = await db.queryOne("SELECT COUNT(*) AS n FROM hits");
+            await tg.sendMessage("Count=" + row.n + " in " + ctx.chat_id);
+        }
+        "#;
+
+        let script = db
+            .create_script(&NewScript {
+                name: "shared-counter".into(),
+                description: "counts across shared channels".into(),
+                prompt: "count".into(),
+                code: code.into(),
+                chat_id: -100111,
+                thread_id: Some(16),
+                trigger_kind: "on_message".into(),
+                cron_expr: None,
+                match_regex: None,
+                capabilities: vec!["db_storage".into(), "send_message".into()],
+                max_writes_per_run: 2,
+            })
+            .await
+            .unwrap();
+        let _ = crate::sandbox::db::SandboxDb::reset_script_db(&cfg.sandbox_db_dir, script.id);
+        let _ = runner.approve_script(script.id).await.unwrap();
+
+        // Attach Channel B (-100222:42) in shared-sandbox mode
+        let _ = db
+            .add_script_scope(script.id, -100222, Some(42))
+            .await
+            .unwrap();
+
+        // Trigger in Channel A
+        runner
+            .handle_incoming_message(
+                TgMessage {
+                    id: 10,
+                    chat_id: -100111,
+                    thread_id: 16,
+                    sender_id: Some(100),
+                    sender_name: "Alice".into(),
+                    sender_username: None,
+                    sender_is_bot: false,
+                    text: "hello A".into(),
+                    date_unix: 1_700_000_100,
+                    outgoing: false,
+                    is_forwarded: false,
+                    reply_to_msg_id: None,
+                    reactions: vec![],
+                },
+                42,
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        // Trigger in Channel B
+        runner
+            .handle_incoming_message(
+                TgMessage {
+                    id: 20,
+                    chat_id: -100222,
+                    thread_id: 42,
+                    sender_id: Some(200),
+                    sender_name: "Bob".into(),
+                    sender_username: None,
+                    sender_is_bot: false,
+                    text: "hello B".into(),
+                    date_unix: 1_700_000_110,
+                    outgoing: false,
+                    is_forwarded: false,
+                    reply_to_msg_id: None,
+                    reactions: vec![],
+                },
+                42,
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let actions = tg.state.lock().await.sent_actions.clone();
+        assert_eq!(actions.len(), 2, "expected 1 reply per channel: {actions:?}");
+        assert_eq!(actions[0].chat_id, -100111);
+        assert_eq!(actions[0].thread_id, Some(16));
+        assert!(actions[0].payload.contains("Count=1 in -100111"));
+        assert_eq!(actions[1].chat_id, -100222);
+        assert_eq!(actions[1].thread_id, Some(42));
+        assert!(actions[1].payload.contains("Count=2 in -100222"));
+
+        let _ = crate::sandbox::db::SandboxDb::reset_script_db(&cfg.sandbox_db_dir, script.id);
     }
 }

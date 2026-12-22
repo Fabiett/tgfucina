@@ -2,9 +2,11 @@ use super::DashboardState;
 use crate::db::ScriptUpdate;
 use crate::format::is_branded_bot_message;
 use crate::generator::{
-    accept_and_apply_fix_proposal, ask_about_scripts, create_script_proposal, generate_new_script,
-    implement_proposal, normalize_and_validate_cron, revise_existing_script,
-    self_check_script_on_message, steer_fix_proposal, steer_script_proposal,
+    accept_and_apply_fix_proposal, approve_proposal_context, ask_about_scripts,
+    create_script_proposal, deny_proposal_context, discover_relevant_group_samples_for_proposal,
+    generate_new_script, implement_proposal, import_script_to_scope, normalize_and_validate_cron,
+    revise_existing_script, self_check_script_on_message, steer_fix_proposal,
+    steer_script_proposal, ImportMode,
 };
 use crate::sandbox::capabilities::{capability_warnings, parse_capabilities};
 use crate::sandbox::db::SandboxDb;
@@ -63,6 +65,8 @@ pub async fn healthz(State(state): State<Arc<DashboardState>>) -> impl IntoRespo
                 "llm_provider": state.runner.llm.provider_name(),
                 "llm_model": state.runner.llm.model_name(),
                 "llm_configured": state.runner.llm.has_api_key(),
+                "anthropic_configured": state.runner.llm.has_anthropic_override(),
+                "anthropic_model": state.runner.llm.anthropic_default_model(),
                 "scripts_total": scripts.len(),
                 "scripts_active": active_scripts,
                 "scripts_draft": draft_scripts,
@@ -198,18 +202,23 @@ pub async fn list_topics(
 pub async fn list_scripts(State(state): State<Arc<DashboardState>>) -> impl IntoResponse {
     match state.runner.db.list_scripts().await {
         Ok(scripts) => {
-            let enriched: Vec<serde_json::Value> = scripts
-                .into_iter()
-                .map(|s| {
-                    let caps = parse_capabilities(&s.capabilities()).unwrap_or_default();
-                    let warnings = capability_warnings(&caps);
-                    serde_json::json!({
-                        "script": s,
-                        "capabilities": s.capabilities(),
-                        "warnings": warnings,
-                    })
-                })
-                .collect();
+            let mut enriched = Vec::with_capacity(scripts.len());
+            for s in scripts {
+                let caps = parse_capabilities(&s.capabilities()).unwrap_or_default();
+                let warnings = capability_warnings(&caps);
+                let scopes = state
+                    .runner
+                    .db
+                    .list_script_scopes(s.id)
+                    .await
+                    .unwrap_or_default();
+                enriched.push(serde_json::json!({
+                    "script": s,
+                    "capabilities": s.capabilities(),
+                    "warnings": warnings,
+                    "scopes": scopes,
+                }));
+            }
             (StatusCode::OK, Json(serde_json::Value::Array(enriched)))
         }
         Err(err) => (
@@ -239,6 +248,12 @@ pub async fn get_script(
                 .list_build_traces(Some("script"), Some(id), 30)
                 .await
                 .unwrap_or_default();
+            let scopes = state
+                .runner
+                .db
+                .list_script_scopes(id)
+                .await
+                .unwrap_or_default();
             (
                 StatusCode::OK,
                 Json(serde_json::json!({
@@ -247,6 +262,7 @@ pub async fn get_script(
                     "warnings": warnings,
                     "revisions": revisions,
                     "traces": traces,
+                    "scopes": scopes,
                 })),
             )
         }
@@ -324,6 +340,8 @@ pub struct CreateProposalBody {
     pub thread_id: Option<i64>,
     pub prompt: String,
     pub reply_to_msg_id: Option<i32>,
+    #[serde(default)]
+    pub llm_override: Option<String>,
 }
 
 pub async fn create_proposal(
@@ -336,6 +354,20 @@ pub async fn create_proposal(
             Json(serde_json::json!({ "error": "Prompt must not be empty" })),
         );
     }
+    let active_llm = match state
+        .runner
+        .llm
+        .resolve_for_prompt(&body.prompt, body.llm_override.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
     let replied_msg = match body.reply_to_msg_id {
         Some(mid) => state
             .runner
@@ -348,7 +380,7 @@ pub async fn create_proposal(
     };
     match create_script_proposal(
         &state.runner.db,
-        &state.runner.llm,
+        &active_llm,
         body.chat_id,
         body.thread_id,
         &body.prompt,
@@ -356,7 +388,20 @@ pub async fn create_proposal(
     )
     .await
     {
-        Ok(res) => (StatusCode::CREATED, Json(serde_json::to_value(res).unwrap())),
+        Ok(mut res) => {
+            if let Ok((updated, _)) = discover_relevant_group_samples_for_proposal(
+                &state.runner.db,
+                &state.runner.tg,
+                res.proposal.id,
+                None,
+                None,
+            )
+            .await
+            {
+                res.proposal = updated;
+            }
+            (StatusCode::CREATED, Json(serde_json::to_value(res).unwrap()))
+        }
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -367,6 +412,8 @@ pub async fn create_proposal(
 #[derive(Deserialize)]
 pub struct SteerBody {
     pub feedback: String,
+    #[serde(default)]
+    pub llm_override: Option<String>,
 }
 
 pub async fn steer_proposal(
@@ -380,8 +427,21 @@ pub async fn steer_proposal(
             Json(serde_json::json!({ "error": "Steering feedback must not be empty" })),
         );
     }
-    match steer_script_proposal(&state.runner.db, &state.runner.llm, id, &body.feedback, None).await
+    let active_llm = match state
+        .runner
+        .llm
+        .resolve_for_prompt(&body.feedback, body.llm_override.as_deref())
+        .await
     {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+    match steer_script_proposal(&state.runner.db, &active_llm, id, &body.feedback, None).await {
         Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
         Err(err) => (
             StatusCode::BAD_REQUEST,
@@ -422,6 +482,94 @@ pub async fn deny_proposal(
 ) -> impl IntoResponse {
     match state.runner.db.set_proposal_status(id, "denied").await {
         Ok(row) => (StatusCode::OK, Json(serde_json::to_value(row).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct FetchContextBody {
+    #[serde(default)]
+    pub chat_ids: Vec<i64>,
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+pub async fn fetch_proposal_context(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<FetchContextBody>,
+) -> impl IntoResponse {
+    let scopes = if body.chat_ids.is_empty() {
+        None
+    } else {
+        Some(
+            body.chat_ids
+                .into_iter()
+                .map(|cid| ScriptScope {
+                    chat_id: cid,
+                    thread_id: None,
+                })
+                .collect(),
+        )
+    };
+    match discover_relevant_group_samples_for_proposal(
+        &state.runner.db,
+        &state.runner.tg,
+        id,
+        scopes,
+        body.query.as_deref(),
+    )
+    .await
+    {
+        Ok((proposal, samples)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "proposal": proposal,
+                "samples": samples,
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ApproveContextBody {
+    #[serde(default)]
+    pub msg_ids: Option<Vec<i32>>,
+}
+
+pub async fn approve_proposal_context_api(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<ApproveContextBody>,
+) -> impl IntoResponse {
+    match approve_proposal_context(&state.runner.db, id, body.msg_ids.as_deref()).await {
+        Ok((proposal, samples)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "proposal": proposal,
+                "approved_count": samples.len(),
+            })),
+        ),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn deny_proposal_context_api(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+) -> impl IntoResponse {
+    match deny_proposal_context(&state.runner.db, id).await {
+        Ok(proposal) => (StatusCode::OK, Json(serde_json::to_value(proposal).unwrap())),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
@@ -505,6 +653,8 @@ pub async fn dismiss_fix(
 #[derive(Deserialize)]
 pub struct ReviseBody {
     pub instruction: String,
+    #[serde(default)]
+    pub llm_override: Option<String>,
 }
 
 pub async fn revise_script(
@@ -518,13 +668,27 @@ pub async fn revise_script(
             Json(serde_json::json!({ "error": "Revision instruction must not be empty" })),
         );
     }
+    let active_llm = match state
+        .runner
+        .llm
+        .resolve_for_prompt(&body.instruction, body.llm_override.as_deref())
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
 
     let limits = state
         .runner
         .sandbox_limits(state.runner.config.script_job_timeout_secs);
     match revise_existing_script(
         &state.runner.db,
-        &state.runner.llm,
+        &active_llm,
         Some(state.runner.tg.clone()),
         id,
         &body.instruction,
@@ -825,7 +989,11 @@ pub async fn run_script(
 pub struct CheckScriptBody {
     pub msg_id: i32,
     #[serde(default)]
+    pub chat_id: Option<i64>,
+    #[serde(default)]
     pub expected_note: Option<String>,
+    #[serde(default)]
+    pub llm_override: Option<String>,
 }
 
 pub async fn check_script(
@@ -849,10 +1017,29 @@ pub async fn check_script(
         }
     };
 
+    let active_llm = match state
+        .runner
+        .llm
+        .resolve_for_prompt(
+            body.expected_note.as_deref().unwrap_or(""),
+            body.llm_override.as_deref(),
+        )
+        .await
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            );
+        }
+    };
+
+    let target_chat_id = body.chat_id.unwrap_or(script.chat_id);
     let target_msg = match state
         .runner
         .tg
-        .get_message_by_id(script.chat_id, body.msg_id)
+        .get_message_by_id(target_chat_id, body.msg_id)
         .await
     {
         Ok(Some(m)) => m,
@@ -860,7 +1047,7 @@ pub async fn check_script(
             return (
                 StatusCode::NOT_FOUND,
                 Json(serde_json::json!({
-                    "error": format!("Message #{} not found in chat {}", body.msg_id, script.chat_id)
+                    "error": format!("Message #{} not found in chat {}", body.msg_id, target_chat_id)
                 })),
             );
         }
@@ -877,7 +1064,7 @@ pub async fn check_script(
         .sandbox_limits(state.runner.config.script_job_timeout_secs);
     match self_check_script_on_message(
         &state.runner.db,
-        &state.runner.llm,
+        &active_llm,
         state.runner.tg.clone(),
         &script,
         &target_msg,
@@ -922,6 +1109,7 @@ pub async fn ask_scripts(
     match ask_about_scripts(
         &state.runner.db,
         &state.runner.llm,
+        Some(state.runner.tg.clone()),
         body.script_id,
         body.chat_id,
         body.thread_id,
@@ -932,6 +1120,75 @@ pub async fn ask_scripts(
     .await
     {
         Ok(res) => (StatusCode::OK, Json(serde_json::to_value(res).unwrap())),
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ImportScriptBody {
+    pub chat_id: i64,
+    #[serde(default)]
+    pub thread_id: Option<i64>,
+    #[serde(default)]
+    pub mode: Option<ImportMode>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn import_script(
+    State(state): State<Arc<DashboardState>>,
+    Path(id): Path<i64>,
+    Json(body): Json<ImportScriptBody>,
+) -> impl IntoResponse {
+    let mode = body.mode.unwrap_or(ImportMode::Clone);
+    match import_script_to_scope(
+        &state.runner.db,
+        id,
+        body.chat_id,
+        body.thread_id,
+        mode,
+        body.name.as_deref(),
+    )
+    .await
+    {
+        Ok(res) => {
+            let status = match res.mode {
+                ImportMode::Shared => StatusCode::OK,
+                ImportMode::Clone => StatusCode::CREATED,
+            };
+            (status, Json(serde_json::to_value(res).unwrap()))
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        ),
+    }
+}
+
+pub async fn delete_script_scope(
+    State(state): State<Arc<DashboardState>>,
+    Path((id, scope_id)): Path<(i64, i64)>,
+) -> impl IntoResponse {
+    match state.runner.db.remove_script_scope(id, scope_id).await {
+        Ok(true) => {
+            let scopes = state
+                .runner
+                .db
+                .list_script_scopes(id)
+                .await
+                .unwrap_or_default();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "detached": true, "scopes": scopes })),
+            )
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Scope #{scope_id} not found on script #{id}") })),
+        ),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "error": err.to_string() })),
