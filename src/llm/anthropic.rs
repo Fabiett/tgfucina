@@ -28,6 +28,10 @@ struct AnthropicMessage {
 struct AnthropicResponse {
     #[serde(default)]
     content: Vec<AnthropicBlock>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    stop_details: Option<serde_json::Value>,
     usage: Option<AnthropicUsage>,
 }
 
@@ -159,10 +163,20 @@ pub async fn complete(
         })
         .collect();
 
+    let supports_temp = supports_temperature(model);
+    // Claude 4.7+/5.x+ models use adaptive thinking whose tokens count toward `max_tokens`
+    // (and support up to 128k output tokens). Give large code/plan requests enough headroom
+    // so thinking + full JSON output do not hit `max_tokens`.
+    let initial_max_tokens = if !supports_temp && req.max_output_tokens >= 4096 {
+        req.max_output_tokens.max(16384)
+    } else {
+        req.max_output_tokens
+    };
+
     let mut payload = AnthropicRequest {
         model: model.to_string(),
-        max_tokens: req.max_output_tokens,
-        temperature: supports_temperature(model).then(|| req.temperature.clamp(0.0, 1.0)),
+        max_tokens: initial_max_tokens,
+        temperature: supports_temp.then(|| req.temperature.clamp(0.0, 1.0)),
         system: if req.system_prompt.trim().is_empty() {
             None
         } else {
@@ -193,36 +207,96 @@ pub async fn complete(
         return Err(map_http_error("anthropic", model, status, &body));
     }
 
-    let parsed: AnthropicResponse =
+    let mut parsed: AnthropicResponse =
         serde_json::from_str(&body).map_err(|e| LlmError::ProviderError {
             provider: "anthropic".to_string(),
             status,
             message: format!("Failed to parse Anthropic JSON: {e}"),
         })?;
 
-    let mut text_blocks = Vec::new();
-    let mut thinking_blocks = Vec::new();
-    for b in parsed.content {
-        match b.kind.as_str() {
-            "text" if !b.text.trim().is_empty() => text_blocks.push(b.text),
-            "thinking" if !b.thinking.trim().is_empty() => thinking_blocks.push(b.thinking),
-            _ => {}
-        }
+    if parsed.stop_reason.as_deref() == Some("refusal") {
+        let detail_str = parsed
+            .stop_details
+            .as_ref()
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "no details".to_string());
+        tracing::warn!(
+            provider = "anthropic",
+            model,
+            stop_details = %detail_str,
+            "Anthropic refused request"
+        );
+        return Err(LlmError::ProviderError {
+            provider: "anthropic".to_string(),
+            status,
+            message: format!("model={model} refused request (stop_reason=refusal): {detail_str}"),
+        });
     }
 
-    let raw_text = text_blocks.join("\n");
-    let (text, inline_think) = split_think_tags(&raw_text);
-    let native_thinking = if thinking_blocks.is_empty() {
-        None
-    } else {
-        Some(thinking_blocks.join("\n\n"))
-    };
-    let reasoning = merge_reasoning(native_thinking, inline_think);
+    let (mut text, mut reasoning) = extract_anthropic_parts(&parsed);
+
+    // Adaptive thinking models (e.g. Claude Opus 5.6) count thinking tokens toward `max_tokens`.
+    // If `max_tokens` was exhausted before any text block was emitted, retry once with a higher cap.
+    if text.is_empty()
+        && parsed.stop_reason.as_deref() == Some("max_tokens")
+        && payload.max_tokens < 32768
+    {
+        let bumped = (payload.max_tokens.saturating_mul(2)).clamp(16384, 32768);
+        tracing::warn!(
+            provider = "anthropic",
+            model,
+            old_max_tokens = payload.max_tokens,
+            new_max_tokens = bumped,
+            "Anthropic exhausted max_tokens before emitting text; retrying with higher max_tokens"
+        );
+        payload.max_tokens = bumped;
+        let retry = send_messages_request(http, &url, api_key, &payload).await?;
+        status = retry.0;
+        body = retry.1;
+        if status >= 400 {
+            return Err(map_http_error("anthropic", model, status, &body));
+        }
+        parsed = serde_json::from_str(&body).map_err(|e| LlmError::ProviderError {
+            provider: "anthropic".to_string(),
+            status,
+            message: format!("Failed to parse Anthropic JSON on retry: {e}"),
+        })?;
+        let extracted = extract_anthropic_parts(&parsed);
+        text = extracted.0;
+        reasoning = merge_reasoning(reasoning, extracted.1);
+    }
 
     if text.is_empty() {
+        tracing::warn!(
+            provider = "anthropic",
+            model,
+            stop_reason = ?parsed.stop_reason,
+            blocks = parsed.content.len(),
+            "Anthropic returned empty text content"
+        );
+        if let Some(reason) = parsed.stop_reason.as_deref() {
+            return Err(LlmError::ProviderError {
+                provider: "anthropic".to_string(),
+                status,
+                message: format!(
+                    "model={model} returned empty text (stop_reason={reason}, blocks={})",
+                    parsed.content.len()
+                ),
+            });
+        }
         return Err(LlmError::EmptyResponse {
             provider: "anthropic".to_string(),
         });
+    }
+
+    if parsed.stop_reason.as_deref() == Some("max_tokens") {
+        tracing::warn!(
+            provider = "anthropic",
+            model,
+            max_tokens = payload.max_tokens,
+            output_tokens = parsed.usage.as_ref().map(|u| u.output_tokens).unwrap_or(0),
+            "Anthropic response hit max_tokens; output may be truncated"
+        );
     }
 
     let (prompt_tokens, completion_tokens, total_tokens) = match parsed.usage {
@@ -241,6 +315,27 @@ pub async fn complete(
         completion_tokens,
         total_tokens,
     })
+}
+
+fn extract_anthropic_parts(parsed: &AnthropicResponse) -> (String, Option<String>) {
+    let mut text_blocks = Vec::new();
+    let mut thinking_blocks = Vec::new();
+    for b in &parsed.content {
+        match b.kind.as_str() {
+            "text" if !b.text.trim().is_empty() => text_blocks.push(b.text.as_str()),
+            "thinking" if !b.thinking.trim().is_empty() => thinking_blocks.push(b.thinking.as_str()),
+            _ => {}
+        }
+    }
+    let raw_text = text_blocks.join("\n");
+    let (text, inline_think) = split_think_tags(&raw_text);
+    let native_thinking = if thinking_blocks.is_empty() {
+        None
+    } else {
+        Some(thinking_blocks.join("\n\n"))
+    };
+    let reasoning = merge_reasoning(native_thinking, inline_think);
+    (text, reasoning)
 }
 
 async fn send_messages_request(
@@ -382,5 +477,97 @@ mod tests {
         .unwrap();
 
         assert_eq!(resp.text, "recovered-without-temp");
+    }
+
+    #[tokio::test]
+    async fn surfaces_refusal_details_instead_of_opaque_empty_response() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [],
+                "stop_reason": "refusal",
+                "stop_details": { "type": "refusal", "category": "reasoning_extraction" },
+                "usage": { "input_tokens": 100, "output_tokens": 0 }
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let http = Client::new();
+        let err = complete(
+            &http,
+            &server.uri(),
+            "sk-ant-test",
+            "claude-opus-5-6",
+            &LlmRequest {
+                system_prompt: "sys".into(),
+                messages: vec![ChatTurn {
+                    role: Role::User,
+                    content: "hi".into(),
+                }],
+                temperature: 0.2,
+                max_output_tokens: 128,
+                json_mode: false,
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.error_code(), "provider_error");
+        let msg = err.to_string();
+        assert!(msg.contains("refusal"));
+        assert!(msg.contains("reasoning_extraction"));
+    }
+
+    #[tokio::test]
+    async fn retries_with_higher_max_tokens_when_thinking_exhausts_budget() {
+        let server = MockServer::start().await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(|req: &Request| {
+                let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+                let mt = body["max_tokens"].as_u64().unwrap_or(0);
+                if mt < 16384 {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "content": [{ "type": "thinking", "thinking": "" }],
+                        "stop_reason": "max_tokens",
+                        "usage": { "input_tokens": 50, "output_tokens": mt }
+                    }))
+                } else {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "content": [{ "type": "text", "text": "{\"ok\":true}" }],
+                        "stop_reason": "end_turn",
+                        "usage": { "input_tokens": 50, "output_tokens": 12 }
+                    }))
+                }
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let http = Client::new();
+        let resp = complete(
+            &http,
+            &server.uri(),
+            "sk-ant-test",
+            "claude-opus-5-6",
+            &LlmRequest {
+                system_prompt: "sys".into(),
+                messages: vec![ChatTurn {
+                    role: Role::User,
+                    content: "hi".into(),
+                }],
+                temperature: 0.2,
+                max_output_tokens: 1024,
+                json_mode: true,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(resp.text, "{\"ok\":true}");
     }
 }

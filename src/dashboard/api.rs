@@ -4,8 +4,9 @@ use crate::format::is_branded_bot_message;
 use crate::generator::{
     accept_and_apply_fix_proposal, approve_and_refine_proposal_context, approve_proposal_context,
     ask_about_scripts, create_script_proposal, deny_proposal_context,
+    discover_and_sanitize_samples_for_script_edit_tier1,
     discover_relevant_group_samples_for_proposal, generate_new_script, implement_proposal,
-    import_script_to_scope, normalize_and_validate_cron, revise_existing_script,
+    import_script_to_scope, normalize_and_validate_cron, revise_existing_script_with_samples,
     self_check_script_on_message, steer_fix_proposal, steer_script_proposal, ImportMode,
 };
 use crate::sandbox::capabilities::{capability_warnings, parse_capabilities};
@@ -703,6 +704,8 @@ pub struct ReviseBody {
     pub instruction: String,
     #[serde(default)]
     pub llm_override: Option<String>,
+    #[serde(default)]
+    pub include_sanitized_samples: bool,
 }
 
 pub async fn revise_script(
@@ -731,16 +734,42 @@ pub async fn revise_script(
         }
     };
 
+    let sanitized_samples = if body.include_sanitized_samples {
+        match state.runner.db.get_script(id).await {
+            Ok(Some(script)) => match discover_and_sanitize_samples_for_script_edit_tier1(
+                &state.runner.db,
+                &state.runner.tg,
+                &state.runner.llm,
+                &script,
+                None,
+                &body.instruction,
+                None,
+            )
+            .await
+            {
+                Ok(res) => res.samples,
+                Err(err) => {
+                    tracing::warn!(script_id = id, error = %err, "Tier 1 sample discovery failed during API revise");
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
     let limits = state
         .runner
         .sandbox_limits(state.runner.config.script_job_timeout_secs);
-    match revise_existing_script(
+    match revise_existing_script_with_samples(
         &state.runner.db,
         &active_llm,
         Some(state.runner.tg.clone()),
         id,
         &body.instruction,
         None,
+        &sanitized_samples,
         &limits,
         state.runner.config.harness_max_attempts,
     )

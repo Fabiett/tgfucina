@@ -25,7 +25,7 @@ Before writing ANY JavaScript code, you MUST first propose a clear, concise natu
 
 Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {
-  "reasoning": "Brief step-by-step chain-of-thought explaining your design choices and tradeoffs.",
+  "notes": "Short 1-2 sentence technical summary of key design choices and tradeoffs.",
   "title": "Short readable title (3-6 words)",
   "summary": "2-3 concise sentences explaining in plain language what the script will do.",
   "trigger_kind": "one_shot" | "on_message" | "cron" | "hybrid",
@@ -57,7 +57,7 @@ const GENERATOR_SYSTEM_PROMPT: &str = r#"You are tgfucina, an expert JavaScript 
 
 You MUST reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {
-  "reasoning": "Step-by-step chain-of-thought explaining how you designed or repaired this code and edge cases handled.",
+  "notes": "Short 1-2 sentence technical summary of design choices and edge cases handled.",
   "name": "short-kebab-slug",
   "description": "One concise sentence describing what this script does.",
   "trigger_kind": "one_shot" | "on_message" | "cron" | "hybrid",
@@ -116,7 +116,7 @@ A sandboxed QuickJS Telegram script exited with an error. Analyze the error, log
 
 Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {
-  "reasoning": "Step-by-step chain-of-thought tracing the error and how your patch resolves it.",
+  "notes": "Short 1-2 sentence technical summary of the failure and patch.",
   "diagnosis": "1-2 concise sentences explaining why the script failed.",
   "fix_summary": "1 concise sentence describing what the proposed fix changes.",
   "capabilities": ["read_history", "send_message", "react", "kv_storage", "db_storage", "llm_call"],
@@ -142,7 +142,7 @@ You are given:
 
 Reply with ONLY a valid JSON object matching this exact schema (no markdown fences, no commentary outside JSON):
 {
-  "reasoning": "Step-by-step CoT tracing the message through match_regex, code branches (including outgoing/bot checks, regex captures, SQL queries), and comparing expected vs actual behavior.",
+  "notes": "Short 1-2 sentence technical summary of how the message passed through match_regex, code branches, and expected vs actual behavior.",
   "verdict": "pass" | "mismatch" | "error",
   "expected": "1-2 concise sentences describing what the script SHOULD have done on this message.",
   "actual": "1-2 concise sentences describing what the script ACTUALLY did on this message (and why).",
@@ -162,7 +162,7 @@ RULES:
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SelfCheckSpec {
-    #[serde(default)]
+    #[serde(default, alias = "notes")]
     pub reasoning: Option<String>,
     pub verdict: String,
     pub expected: String,
@@ -203,7 +203,7 @@ You MUST reply with ONLY a valid JSON object matching ONE of these two exact sch
 
 1) When you need live read-only data from Telegram or a script's SandboxDB:
 {
-  "reasoning": "Why you are calling this read-only tool.",
+  "notes": "Why you are calling this read-only tool.",
   "tool_call": {
     "name": "list_dialogs" | "list_forum_topics" | "get_messages" | "get_message" | "search_messages" | "get_script_details" | "query_script_db",
     "args": { ... }
@@ -212,7 +212,7 @@ You MUST reply with ONLY a valid JSON object matching ONE of these two exact sch
 
 2) When you have enough verified data to answer the user:
 {
-  "reasoning": "Brief step-by-step analysis of the gathered facts.",
+  "notes": "Short summary of the verified facts used.",
   "answer": "Clear, concise, accurate natural-language reply in the SAME language the user asked in. Plain text only (no raw HTML tags; short bullet points or inline backticks are fine)."
 }
 
@@ -248,7 +248,7 @@ struct AskToolCall {
 
 #[derive(Debug, Clone, Deserialize)]
 struct AskTurnSpec {
-    #[serde(default)]
+    #[serde(default, alias = "notes")]
     reasoning: Option<String>,
     #[serde(default)]
     tool_call: Option<AskToolCall>,
@@ -304,7 +304,7 @@ pub struct RetrievalPlanSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NaturalProposalSpec {
-    #[serde(default)]
+    #[serde(default, alias = "notes")]
     pub reasoning: Option<String>,
     pub title: String,
     pub summary: String,
@@ -331,7 +331,7 @@ pub struct NaturalProposalSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GeneratedSpec {
-    #[serde(default)]
+    #[serde(default, alias = "notes")]
     pub reasoning: Option<String>,
     pub name: String,
     pub description: String,
@@ -347,7 +347,7 @@ pub struct GeneratedSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosedFixSpec {
-    #[serde(default)]
+    #[serde(default, alias = "notes")]
     pub reasoning: Option<String>,
     pub diagnosis: String,
     pub fix_summary: String,
@@ -2507,7 +2507,7 @@ pub async fn ask_about_scripts(
                         });
                         turns.push(ChatTurn {
                             role: Role::User,
-                            content: "Tool call budget reached. Provide your final JSON `{ \"reasoning\": \"...\", \"answer\": \"...\" }` now using the information already gathered.".to_string(),
+                            content: "Tool call budget reached. Provide your final JSON `{ \"notes\": \"...\", \"answer\": \"...\" }` now using the information already gathered.".to_string(),
                         });
                         let final_req = LlmRequest {
                             system_prompt: ASK_SYSTEM_PROMPT.to_string(),

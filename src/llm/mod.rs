@@ -218,7 +218,7 @@ impl LlmClient {
 
         let mut builder = Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(120))
+            .timeout(Duration::from_secs(180))
             .user_agent(concat!("tgfucina/", env!("CARGO_PKG_VERSION")));
 
         if force_ipv4 {
