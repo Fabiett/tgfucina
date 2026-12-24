@@ -460,7 +460,7 @@ pub async fn create_script_proposal(
 ) -> Result<ProposalResult> {
     let active_llm = llm.tier2_engineer(None).await?;
     let scope_desc = format_scope_context(db, chat_id, thread_id).await?;
-    let reply_block = format_reply_context(replied_msg);
+    let reply_block = format_reply_context_redacted(replied_msg);
     let user_msg = format!(
         "{scope_desc}{reply_block}\n\nUser request:\n{}",
         prompt.trim()
@@ -546,7 +546,7 @@ pub async fn steer_script_proposal(
         .reply_context_json
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok());
-    let reply_block = format_reply_context(extra_replied_msg.or(stored_reply.as_ref()));
+    let reply_block = format_reply_context_redacted(extra_replied_msg.or(stored_reply.as_ref()));
     let approved_samples_block = format_approved_group_samples(&existing);
 
     let mut history: Vec<PromptTurnRecord> =
@@ -801,7 +801,7 @@ pub async fn implement_proposal(
         .reply_context_json
         .as_deref()
         .and_then(|j| serde_json::from_str(j).ok());
-    let reply_block = format_reply_context(replied_msg.as_ref());
+    let reply_block = format_reply_context_redacted(replied_msg.as_ref());
     let approved_samples_block = format_approved_group_samples(&proposal);
 
     let history: Vec<PromptTurnRecord> =
@@ -1004,6 +1004,35 @@ pub async fn revise_existing_script(
     limits: &SandboxLimits,
     max_attempts: usize,
 ) -> Result<GenerateResult> {
+    revise_existing_script_with_samples(
+        db,
+        llm,
+        live_tg,
+        script_id,
+        instruction,
+        replied_msg,
+        &[],
+        limits,
+        max_attempts,
+    )
+    .await
+}
+
+/// Revises an existing script with Tier 2 (Anthropic) using ONLY owner-approved,
+/// Tier-1-sanitized chat samples (and deterministically redacted reply context, if any).
+/// Also replays the approved sanitized samples as real fixtures in the Self-Testing Harness.
+#[allow(clippy::too_many_arguments)]
+pub async fn revise_existing_script_with_samples(
+    db: &Db,
+    llm: &LlmClient,
+    live_tg: Option<Arc<dyn TgGateway>>,
+    script_id: i64,
+    instruction: &str,
+    replied_msg: Option<&TgMessage>,
+    approved_samples: &[ContextSampleMessage],
+    limits: &SandboxLimits,
+    max_attempts: usize,
+) -> Result<GenerateResult> {
     let existing = db
         .get_script(script_id)
         .await?
@@ -1023,9 +1052,10 @@ pub async fn revise_existing_script(
         ));
     }
 
-    let reply_block = format_reply_context(replied_msg);
+    let reply_block = format_reply_context_redacted(replied_msg);
+    let approved_samples_block = format_sanitized_samples_block(approved_samples);
     let user_msg = format!(
-        "Existing script #{id} (v{ver}):\nName: {name}\nDescription: {desc}\nTrigger: {trig}\nCron: {cron:?}\nMatch regex: {regex:?}\nCapabilities: {caps}\n\nCurrent code:\n```js\n{code}\n```\n\nRecent run history:\n{runs}{reply_block}\n\nRevision instruction:\n{inst}",
+        "Existing script #{id} (v{ver}):\nName: {name}\nDescription: {desc}\nTrigger: {trig}\nCron: {cron:?}\nMatch regex: {regex:?}\nCapabilities: {caps}\n\nCurrent code:\n```js\n{code}\n```\n\nRecent run history:\n{runs}{reply_block}{approved_samples_block}\n\nRevision instruction:\n{inst}",
         id = existing.id,
         ver = existing.version,
         name = existing.name,
@@ -1039,6 +1069,10 @@ pub async fn revise_existing_script(
         inst = instruction
     );
 
+    let approved_fixtures: Vec<TgMessage> = approved_samples
+        .iter()
+        .map(ContextSampleMessage::to_tg_message)
+        .collect();
     let active_llm = llm.tier2_engineer(None).await?;
     let (spec, harness, _trace_ids) = synthesize_and_verify_with_harness(
         db,
@@ -1052,7 +1086,7 @@ pub async fn revise_existing_script(
         existing.thread_id,
         existing.max_writes_per_run.max(1) as usize,
         user_msg,
-        &[],
+        &approved_fixtures,
         limits,
         max_attempts,
     )
@@ -3063,11 +3097,15 @@ pub fn format_approved_group_samples(proposal: &ProposalRow) -> String {
         return String::new();
     }
     let samples = parse_proposal_context_samples(proposal);
+    format_sanitized_samples_block(&samples)
+}
+
+pub fn format_sanitized_samples_block(samples: &[ContextSampleMessage]) -> String {
     if samples.is_empty() {
         return String::new();
     }
     let mut lines = vec![format!(
-        "\n\nUser-approved sample messages from relevant group(s) ({} messages, sender names preserved as-is):",
+        "\n\nUser-approved Tier-1-sanitized sample messages from relevant group(s) ({} messages):",
         samples.len()
     )];
     for s in samples.iter().take(12) {
@@ -3417,28 +3455,28 @@ pub async fn approve_proposal_context(
     Ok((updated, samples))
 }
 
-/// Tier 1 Private Gatekeeper: evaluates raw local group messages on the private Hetzner/open
-/// model, selects the minimal representative set, redacts sensitive personal details (names,
-/// emails, phones, secrets/IBANs), and stores the sanitized preview awaiting explicit owner
-/// approval before Tier 2 (Anthropic) ever sees them.
-pub async fn discover_and_sanitize_samples_tier1(
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScriptEditTier1Result {
+    pub fetched_count: usize,
+    pub samples: Vec<ContextSampleMessage>,
+    pub redactions: Vec<String>,
+}
+
+/// Core Tier 1 Private Gatekeeper sanitizer: applies deterministic PII redaction + sender
+/// pseudonymization (`User1`, `User2`, ...) and then invokes the private Tier 1 LLM (Hetzner /
+/// open model) to select the minimal representative subset (2 to 6 messages) and semantically
+/// redact any remaining sensitive personal details. Never touches Tier 2 (Anthropic).
+async fn sanitize_samples_with_tier1(
     db: &Db,
-    tg: &Arc<dyn TgGateway>,
     llm: &LlmClient,
-    proposal_id: i64,
-    explicit_scope: Option<ScriptScope>,
-    extra_query: Option<&str>,
-) -> Result<(ProposalRow, Vec<ContextSampleMessage>, Vec<String>)> {
-    let (proposal, raw_samples) = discover_relevant_group_samples_for_proposal(
-        db,
-        tg,
-        proposal_id,
-        explicit_scope.map(|s| vec![s]),
-        extra_query,
-    )
-    .await?;
+    entity_kind: &str,
+    entity_id: Option<i64>,
+    script_id: Option<i64>,
+    context_summary: &str,
+    raw_samples: Vec<ContextSampleMessage>,
+) -> (Vec<ContextSampleMessage>, Vec<String>) {
     if raw_samples.is_empty() {
-        return Ok((proposal, Vec::new(), Vec::new()));
+        return (Vec::new(), Vec::new());
     }
 
     // 1. Deterministic regex redaction pass (defense-in-depth before & after Tier 1 LLM)
@@ -3446,7 +3484,7 @@ pub async fn discover_and_sanitize_samples_tier1(
     let mut sanitized: Vec<ContextSampleMessage> = Vec::new();
     let mut redactions: Vec<String> = Vec::new();
 
-    for mut sample in raw_samples.clone() {
+    for mut sample in raw_samples {
         let orig_sender = sample.sender_name.clone();
         let next_idx = name_map.len() + 1;
         let alias = name_map
@@ -3496,8 +3534,8 @@ pub async fn discover_and_sanitize_samples_tier1(
             messages: vec![ChatTurn {
                 role: Role::User,
                 content: format!(
-                    "Proposal context:\n{}\n\nCandidate messages:\n{}",
-                    truncate_chars(&proposal.proposal_markdown, 800),
+                    "Task context:\n{}\n\nCandidate messages:\n{}",
+                    truncate_chars(context_summary, 800),
                     preview_json
                 ),
             }],
@@ -3506,58 +3544,295 @@ pub async fn discover_and_sanitize_samples_tier1(
             json_mode: true,
         };
         let started = Instant::now();
-        if let Ok(resp) = tier1.complete(&req).await {
-            let _ = db
-                .record_build_trace(&NewBuildTrace {
-                    entity_kind: "proposal".into(),
-                    entity_id: Some(proposal_id),
-                    stage: "tier1_gatekeeper_sanitize".into(),
-                    status: "ok".into(),
-                    provider: Some(tier1.provider_name().into()),
-                    model: Some(tier1.model_name().into()),
-                    duration_ms: started.elapsed().as_millis() as i64,
-                    tokens: resp.total_tokens as i64,
-                    reasoning_text: resp.reasoning.unwrap_or_default(),
-                    log_text: truncate_chars(&resp.text, 1200),
-                })
-                .await;
+        match complete_and_record_llm(db, &tier1, "tier1_gatekeeper_sanitize", script_id, &req).await
+        {
+            Ok(resp) => {
+                let _ = db
+                    .record_build_trace(&NewBuildTrace {
+                        entity_kind: entity_kind.into(),
+                        entity_id,
+                        stage: "tier1_gatekeeper_sanitize".into(),
+                        status: "ok".into(),
+                        provider: Some(tier1.provider_name().into()),
+                        model: Some(tier1.model_name().into()),
+                        duration_ms: started.elapsed().as_millis() as i64,
+                        tokens: resp.total_tokens as i64,
+                        reasoning_text: resp.reasoning.unwrap_or_default(),
+                        log_text: truncate_chars(&resp.text, 1200),
+                    })
+                    .await;
 
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(extract_json_object(&resp.text)) {
-                if let Some(ids) = val.get("selected_msg_ids").and_then(|v| v.as_array()) {
-                    let chosen: Vec<i32> = ids
-                        .iter()
-                        .filter_map(|x| x.as_i64().map(|n| n as i32))
-                        .collect();
-                    if !chosen.is_empty() {
-                        sanitized.retain(|s| chosen.contains(&s.msg_id));
+                if let Ok(val) =
+                    serde_json::from_str::<serde_json::Value>(extract_json_object(&resp.text))
+                {
+                    if let Some(ids) = val.get("selected_msg_ids").and_then(|v| v.as_array()) {
+                        let chosen: Vec<i32> = ids
+                            .iter()
+                            .filter_map(|x| x.as_i64().map(|n| n as i32))
+                            .collect();
+                        if !chosen.is_empty() {
+                            sanitized.retain(|s| chosen.contains(&s.msg_id));
+                        }
                     }
-                }
-                if let Some(map) = val.get("sanitized_texts").and_then(|v| v.as_object()) {
-                    for s in &mut sanitized {
-                        if let Some(t) = map.get(&s.msg_id.to_string()).and_then(|v| v.as_str()) {
-                            let (clean, _) = redact_sensitive_text(t);
-                            s.text = clean;
+                    if let Some(map) = val.get("sanitized_texts").and_then(|v| v.as_object()) {
+                        for s in &mut sanitized {
+                            if let Some(t) =
+                                map.get(&s.msg_id.to_string()).and_then(|v| v.as_str())
+                            {
+                                let (clean, _) = redact_sensitive_text(t);
+                                s.text = clean;
+                            }
+                        }
+                    }
+                    if let Some(reds) = val.get("redactions").and_then(|v| v.as_array()) {
+                        for r in reds.iter().filter_map(|v| v.as_str()) {
+                            let clean = r.trim().to_string();
+                            if !clean.is_empty() && !redactions.contains(&clean) {
+                                redactions.push(clean);
+                            }
                         }
                     }
                 }
-                if let Some(reds) = val.get("redactions").and_then(|v| v.as_array()) {
-                    for r in reds.iter().filter_map(|v| v.as_str()) {
-                        let clean = r.trim().to_string();
-                        if !clean.is_empty() && !redactions.contains(&clean) {
-                            redactions.push(clean);
-                        }
-                    }
-                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    entity_kind,
+                    ?entity_id,
+                    error = %err,
+                    "Tier 1 gatekeeper LLM call failed; keeping deterministic redaction only"
+                );
             }
         }
     }
 
     sanitized.truncate(6);
+    (sanitized, redactions)
+}
+
+/// Tier 1 Private Gatekeeper: evaluates raw local group messages on the private Hetzner/open
+/// model, selects the minimal representative set, redacts sensitive personal details (names,
+/// emails, phones, secrets/IBANs), and stores the sanitized preview awaiting explicit owner
+/// approval before Tier 2 (Anthropic) ever sees them.
+pub async fn discover_and_sanitize_samples_tier1(
+    db: &Db,
+    tg: &Arc<dyn TgGateway>,
+    llm: &LlmClient,
+    proposal_id: i64,
+    explicit_scope: Option<ScriptScope>,
+    extra_query: Option<&str>,
+) -> Result<(ProposalRow, Vec<ContextSampleMessage>, Vec<String>)> {
+    let (proposal, raw_samples) = discover_relevant_group_samples_for_proposal(
+        db,
+        tg,
+        proposal_id,
+        explicit_scope.map(|s| vec![s]),
+        extra_query,
+    )
+    .await?;
+    if raw_samples.is_empty() {
+        return Ok((proposal, Vec::new(), Vec::new()));
+    }
+
+    let (sanitized, redactions) = sanitize_samples_with_tier1(
+        db,
+        llm,
+        "proposal",
+        Some(proposal_id),
+        None,
+        &proposal.proposal_markdown,
+        raw_samples,
+    )
+    .await;
+
     let json = serde_json::to_string(&sanitized)?;
     let updated = db
         .set_proposal_sanitized_context(proposal_id, Some(&json), "awaiting_confirmation")
         .await?;
     Ok((updated, sanitized, redactions))
+}
+
+/// Tier 1 Private Gatekeeper for `.script edit`: fetches relevant local messages from the
+/// script's whitelisted chat/topic scope(s) (and includes any replied-to message), then runs
+/// deterministic + Tier 1 (Hetzner) inspection and redaction BEFORE Tier 2 (Anthropic) is ever
+/// invoked.
+#[allow(clippy::too_many_arguments)]
+pub async fn discover_and_sanitize_samples_for_script_edit_tier1(
+    db: &Db,
+    tg: &Arc<dyn TgGateway>,
+    llm: &LlmClient,
+    script: &ScriptRow,
+    origin_scope: Option<ScriptScope>,
+    instruction: &str,
+    replied_msg: Option<&TgMessage>,
+) -> Result<ScriptEditTier1Result> {
+    let combined = format!(
+        "{} {} {}",
+        script.name,
+        script.description,
+        instruction.trim()
+    );
+    let (special_tokens, keywords) = extract_relevance_terms(&combined);
+    let mut search_queries: Vec<String> = special_tokens.iter().take(4).cloned().collect();
+    if search_queries.is_empty() {
+        for kw in keywords.iter().filter(|k| k.len() >= 4).take(2) {
+            search_queries.push(kw.clone());
+        }
+    }
+
+    let known_chats = db.list_chats().await.unwrap_or_default();
+    let title_for = |cid: i64| -> String {
+        known_chats
+            .iter()
+            .find(|c| c.chat_id == cid)
+            .map(|c| c.title.clone())
+            .unwrap_or_else(|| format!("Chat {cid}"))
+    };
+
+    let mut target_scopes: Vec<ScriptScope> = Vec::new();
+    if let Ok(scopes) = db.list_script_scopes(script.id).await {
+        for sc in scopes {
+            let candidate = ScriptScope {
+                chat_id: sc.chat_id,
+                thread_id: sc.thread_id,
+            };
+            if !target_scopes.contains(&candidate) {
+                target_scopes.push(candidate);
+            }
+        }
+    }
+    if target_scopes.is_empty() {
+        target_scopes.push(ScriptScope {
+            chat_id: script.chat_id,
+            thread_id: script.thread_id,
+        });
+    }
+    if let Some(orig) = origin_scope {
+        if !target_scopes.contains(&orig) {
+            target_scopes.push(orig);
+        }
+    }
+
+    let mut by_key: std::collections::HashMap<(i64, i32), ContextSampleMessage> =
+        std::collections::HashMap::new();
+
+    if let Some(rm) = replied_msg {
+        let chat_title = title_for(rm.chat_id);
+        ingest_sample_candidate(
+            &mut by_key,
+            rm.clone(),
+            &chat_title,
+            &special_tokens,
+            &keywords,
+            Some("replied_message"),
+        );
+        if let Some(entry) = by_key.get_mut(&(rm.chat_id, rm.id)) {
+            entry.score += 100;
+        }
+    }
+
+    for scope in target_scopes.into_iter().take(3) {
+        let chat_title = title_for(scope.chat_id);
+
+        for query in &search_queries {
+            let found = tg
+                .search_messages(&scope, query, 15)
+                .await
+                .unwrap_or_default();
+            for m in found {
+                ingest_sample_candidate(
+                    &mut by_key,
+                    m,
+                    &chat_title,
+                    &special_tokens,
+                    &keywords,
+                    Some(query),
+                );
+            }
+        }
+
+        let recent = tg
+            .get_messages(
+                &scope,
+                HistoryQuery {
+                    limit: 50,
+                    offset_id: None,
+                    min_id: None,
+                    since_unix: None,
+                },
+            )
+            .await
+            .unwrap_or_default();
+        for m in recent {
+            ingest_sample_candidate(
+                &mut by_key,
+                m,
+                &chat_title,
+                &special_tokens,
+                &keywords,
+                None,
+            );
+        }
+    }
+
+    let fetched_count = by_key.len();
+    if fetched_count == 0 {
+        return Ok(ScriptEditTier1Result {
+            fetched_count: 0,
+            samples: Vec::new(),
+            redactions: Vec::new(),
+        });
+    }
+
+    let mut candidates: Vec<ContextSampleMessage> = by_key.into_values().collect();
+    candidates.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| b.date_unix.cmp(&a.date_unix)));
+
+    let has_matches = candidates.iter().any(|c| c.score > 0);
+    let pool: Vec<ContextSampleMessage> = if has_matches {
+        candidates.into_iter().filter(|c| c.score > 0).collect()
+    } else {
+        candidates
+    };
+
+    let mut template_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
+    let mut selected: Vec<ContextSampleMessage> = Vec::new();
+    let target_cap = if has_matches { 10 } else { 5 };
+    for cand in pool {
+        let sig = normalized_template_signature(&cand.text);
+        let cnt = template_counts.entry(sig).or_insert(0);
+        if *cnt >= 2 {
+            continue;
+        }
+        *cnt += 1;
+        selected.push(cand);
+        if selected.len() >= target_cap {
+            break;
+        }
+    }
+
+    let ctx_summary = format!(
+        "Script '{}' (v{}): {}\nEdit instruction: {}",
+        script.name,
+        script.version,
+        script.description,
+        instruction.trim()
+    );
+    let (sanitized, redactions) = sanitize_samples_with_tier1(
+        db,
+        llm,
+        "script",
+        Some(script.id),
+        Some(script.id),
+        &ctx_summary,
+        selected,
+    )
+    .await;
+
+    Ok(ScriptEditTier1Result {
+        fetched_count,
+        samples: sanitized,
+        redactions,
+    })
 }
 
 /// Deterministic defense-in-depth redaction for emails, phones, IBANs, and API tokens.
@@ -3929,6 +4204,31 @@ fn format_reply_context(replied_msg: Option<&TgMessage>) -> String {
         m.sender_username,
         m.sender_is_bot,
         truncate_chars(&m.text, 600),
+        rx
+    )
+}
+
+/// Defense-in-depth redaction for replied-to messages before any Tier 2 (Anthropic) prompt:
+/// pseudonymizes sender name, strips username, and scrubs emails/phones/IBANs/tokens.
+fn format_reply_context_redacted(replied_msg: Option<&TgMessage>) -> String {
+    let Some(m) = replied_msg else {
+        return String::new();
+    };
+    let (clean_text, _) = redact_sensitive_text(&m.text);
+    let rx = if m.reactions.is_empty() {
+        "none".to_string()
+    } else {
+        m.reactions
+            .iter()
+            .map(|r| format!("{}x{}", r.emoji, r.count))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    format!(
+        "\n\nReplied-to message context (sanitized, msg_id={}):\n- Sender: User1 (is_bot={})\n- Text: {}\n- Reactions: {}",
+        m.id,
+        m.sender_is_bot,
+        truncate_chars(&clean_text, 600),
         rx
     )
 }
@@ -5077,6 +5377,160 @@ mod tests {
             assert!(!body.contains("mario.rossi@secret.it"), "PII email leaked to Tier 2!");
             assert!(!body.contains("333 123 4567"), "PII phone leaked to Tier 2!");
             assert!(body.contains("[REDACTED_EMAIL]"), "Sanitized sample should reach Tier 2 after approval");
+        }
+    }
+
+    #[tokio::test]
+    async fn script_edit_runs_tier1_hetzner_before_tier2_anthropic_and_redacts_messages() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let tier1_server = MockServer::start().await;
+        let tier2_server = MockServer::start().await;
+
+        // Tier 1 (Hetzner) inspects raw fetched messages and returns sanitized subset
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": serde_json::json!({
+                            "selected_msg_ids": [501],
+                            "sanitized_texts": {
+                                "501": "#Wordle 123 3/6\nContact: [REDACTED_EMAIL] [REDACTED_PHONE]"
+                            },
+                            "redactions": ["emails", "phones", "sender_names"]
+                        }).to_string()
+                    }
+                }],
+                "usage": { "prompt_tokens": 40, "completion_tokens": 25, "total_tokens": 65 }
+            })))
+            .mount(&tier1_server)
+            .await;
+
+        // Tier 2 (Anthropic) synthesizes the revised script
+        let revised_json = serde_json::json!({
+            "name": "wordle_tracker",
+            "description": "Tracks Wordle scores with updated parser",
+            "trigger_kind": "on_message",
+            "cron_expr": null,
+            "match_regex": "#Wordle",
+            "capabilities": ["notify_owner"],
+            "code": "async function onMessage(ctx) { if (ctx.message && ctx.message.text.includes('#Wordle')) { await notify.send('Wordle logged'); } }"
+        });
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{ "type": "text", "text": revised_json.to_string() }],
+                "usage": { "input_tokens": 90, "output_tokens": 50 }
+            })))
+            .mount(&tier2_server)
+            .await;
+
+        let script = db
+            .create_script(&crate::db::NewScript {
+                name: "wordle_tracker".into(),
+                description: "Tracks Wordle scores".into(),
+                prompt: "Track #Wordle".into(),
+                code: "async function onMessage(ctx) {}".into(),
+                chat_id: -100555,
+                thread_id: Some(7),
+                trigger_kind: "on_message".into(),
+                cron_expr: None,
+                match_regex: Some("#Wordle".into()),
+                capabilities: vec!["notify_owner".into()],
+                max_writes_per_run: 3,
+            })
+            .await
+            .unwrap();
+
+        let tg = Arc::new(crate::tg::MockTgGateway::new());
+        {
+            let mut st = tg.state.lock().await;
+            st.messages.push(TgMessage {
+                id: 501,
+                chat_id: -100555,
+                thread_id: 7,
+                sender_id: Some(88),
+                sender_name: "Giulia Bianchi".into(),
+                sender_username: Some("giuliab".into()),
+                sender_is_bot: false,
+                text: "#Wordle 123 3/6\nContact: giulia.bianchi@private.it 339 987 6543".into(),
+                date_unix: 1_700_000_500,
+                outgoing: false,
+                is_forwarded: false,
+                reply_to_msg_id: None,
+                reactions: vec![],
+            });
+        }
+
+        let llm = LlmClient::new(
+            "hetzner",
+            "zai-org/GLM-5.3-Flash".into(),
+            "hetzner-key".into(),
+            Some(tier1_server.uri()),
+            false,
+        )
+        .unwrap()
+        .with_anthropic_override(crate::llm::AnthropicOverrideConfig::new(
+            "ant-key".into(),
+            "claude-opus-5-6".into(),
+            None,
+            None,
+            Some(tier2_server.uri()),
+        ));
+
+        let tg_dyn: Arc<dyn TgGateway> = tg.clone();
+        let tier1_res = discover_and_sanitize_samples_for_script_edit_tier1(
+            &db,
+            &tg_dyn,
+            &llm,
+            &script,
+            None,
+            "Also notify owner on #Wordle",
+            None,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(tier1_res.fetched_count, 1);
+        assert_eq!(tier1_res.samples.len(), 1);
+        assert_eq!(tier1_res.samples[0].sender_name, "User1");
+        assert!(tier1_res.samples[0].sender_username.is_none());
+        assert!(!tier1_res.samples[0].text.contains("giulia.bianchi@private.it"));
+        assert!(!tier1_res.samples[0].text.contains("339 987 6543"));
+
+        // Tier 1 (Hetzner) MUST have been called, while Tier 2 (Anthropic) MUST have 0 calls yet!
+        assert_eq!(tier1_server.received_requests().await.unwrap().len(), 1);
+        assert!(tier2_server.received_requests().await.unwrap().is_empty());
+
+        // After owner approval, Tier 2 (Anthropic) revises using ONLY sanitized samples
+        let revised = revise_existing_script_with_samples(
+            &db,
+            &llm,
+            None,
+            script.id,
+            "Also notify owner on #Wordle",
+            None,
+            &tier1_res.samples,
+            &test_limits(),
+            2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(revised.script.version, 2);
+        assert!(revised.harness.passed);
+
+        let tier2_reqs = tier2_server.received_requests().await.unwrap();
+        assert!(!tier2_reqs.is_empty());
+        for r in tier2_reqs {
+            let body = String::from_utf8_lossy(&r.body);
+            assert!(!body.contains("Giulia Bianchi"), "PII name leaked to Tier 2!");
+            assert!(!body.contains("giuliab"), "PII username leaked to Tier 2!");
+            assert!(!body.contains("giulia.bianchi@private.it"), "PII email leaked to Tier 2!");
+            assert!(!body.contains("339 987 6543"), "PII phone leaked to Tier 2!");
+            assert!(body.contains("[REDACTED_EMAIL]"), "Sanitized sample should reach Tier 2 after approval");
+            // Also verify claude-opus-5-6 did not send deprecated `temperature`!
+            let parsed: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            assert!(parsed.get("temperature").is_none(), "claude-opus-5-6 must omit deprecated temperature");
         }
     }
 }

@@ -3,16 +3,19 @@ use crate::db::{FixProposalRow, ProposalRow, ScriptRow};
 use crate::format::{escape_html, truncate_chars};
 use crate::generator::{
     accept_and_apply_fix_proposal, approve_and_refine_proposal_context, ask_multi_source,
-    create_script_proposal, deny_proposal_context, discover_and_sanitize_samples_tier1,
+    create_script_proposal, deny_proposal_context,
+    discover_and_sanitize_samples_for_script_edit_tier1, discover_and_sanitize_samples_tier1,
     implement_proposal, parse_proposal_context_samples, parse_proposal_retrieval_plan,
-    revise_existing_script, self_check_script_on_message, steer_script_proposal, AskScope,
+    revise_existing_script_with_samples, self_check_script_on_message, steer_script_proposal,
+    AskScope, ContextSampleMessage,
 };
 use crate::runner::Runner;
 use crate::sandbox::capabilities::{parse_capabilities, validate_runner_and_capabilities};
 use crate::sandbox::db::SandboxDb;
 use crate::tg::bot_api::{BotUpdate, InlineButton, InlineKeyboard};
-use crate::tg::TgMessage;
+use crate::tg::{ScriptScope, TgMessage};
 use anyhow::Result;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// Strict start-of-message command check: ONLY `.script`, `.ask`, or `.help`
@@ -895,6 +898,14 @@ pub fn format_proposal_control_card(
     (lines.join("\n"), InlineKeyboard::new(rows))
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingScriptEditPayload {
+    instruction: String,
+    samples: Vec<ContextSampleMessage>,
+    redactions: Vec<String>,
+    origin: OriginRef,
+}
+
 async fn handle_script_edit(
     runner: &Arc<Runner>,
     origin: &OriginRef,
@@ -908,7 +919,7 @@ async fn handle_script_edit(
             ControlTopic::Proposals,
             Some(origin),
             &format!(
-                "⏳ <b>Revising <code>{}</code> (v{}) with Tier 2 (Anthropic)...</b>",
+                "🔒 <b>Tier 1 (Hetzner) scanning &amp; sanitizing chat messages for <code>{}</code> (v{})...</b>",
                 escape_html(&script.name),
                 script.version
             ),
@@ -916,23 +927,159 @@ async fn handle_script_edit(
         )
         .await?;
 
+    let origin_scope = Some(ScriptScope {
+        chat_id: origin.chat_id,
+        thread_id: origin.thread_id,
+    });
+    let tier1_res = match discover_and_sanitize_samples_for_script_edit_tier1(
+        &runner.db,
+        &runner.tg,
+        &runner.llm,
+        script,
+        origin_scope,
+        changes,
+        replied_msg,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            tracing::warn!(
+                script_id = script.id,
+                error = %err,
+                "Tier 1 edit sample discovery failed; proceeding without chat samples"
+            );
+            crate::generator::ScriptEditTier1Result {
+                fetched_count: 0,
+                samples: Vec::new(),
+                redactions: Vec::new(),
+            }
+        }
+    };
+
+    if !tier1_res.samples.is_empty() {
+        let payload = PendingScriptEditPayload {
+            instruction: changes.to_string(),
+            samples: tier1_res.samples.clone(),
+            redactions: tier1_res.redactions.clone(),
+            origin: origin.clone(),
+        };
+        let payload_json = serde_json::to_string(&payload)?;
+        let conf = runner
+            .db
+            .create_confirmation("script_edit", script.id, &payload_json)
+            .await?;
+        let _ = runner
+            .db
+            .set_confirmation_msg_id(conf.id, progress_id as i64)
+            .await;
+
+        let red_note = if tier1_res.redactions.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " · redacted: <i>{}</i>",
+                escape_html(&tier1_res.redactions.join(", "))
+            )
+        };
+        let preview: Vec<String> = tier1_res
+            .samples
+            .iter()
+            .take(6)
+            .map(|s| {
+                format!(
+                    "• [{}] {}: {}",
+                    escape_html(&s.chat_title),
+                    escape_html(&s.sender_name),
+                    escape_html(&truncate_chars(&s.text, 120))
+                )
+            })
+            .collect();
+        let body = format!(
+            "✏️ <b>Edit Request: <code>{}</code> (v{})</b>\n\
+            Changes: <i>{}</i>\n\n\
+            🔒 <b>Tier 1 (Hetzner) Privacy Gate — {} msg(s) scanned → {} sanitized sample(s) ready{red_note}</b>\n\
+            <i>Zero chat messages reach Anthropic until you approve below.</i>\n\
+            <blockquote expandable>{}</blockquote>",
+            escape_html(&script.name),
+            script.version,
+            escape_html(&truncate_chars(changes, 300)),
+            tier1_res.fetched_count,
+            tier1_res.samples.len(),
+            preview.join("\n")
+        );
+        let kb = InlineKeyboard::new(vec![
+            vec![
+                InlineButton::callback(
+                    "🚀 Approve Samples & Revise",
+                    format!("edit:okctx:{}", conf.id),
+                ),
+                InlineButton::callback(
+                    "🚀 Revise Without Samples",
+                    format!("edit:ok:{}", conf.id),
+                ),
+            ],
+            vec![InlineButton::callback(
+                "✖️ Cancel",
+                format!("edit:cancel:{}", conf.id),
+            )],
+        ]);
+        let _ = runner
+            .control_bot
+            .edit(ControlTopic::Proposals, progress_id, Some(origin), &body, Some(&kb))
+            .await;
+        return Ok(());
+    }
+
+    let _ = runner
+        .control_bot
+        .edit(
+            ControlTopic::Proposals,
+            progress_id,
+            Some(origin),
+            &format!(
+                "🔒 Tier 1 (Hetzner) found no chat messages to attach.\n⏳ <b>Revising <code>{}</code> (v{}) with Tier 2 (Anthropic)...</b>",
+                escape_html(&script.name),
+                script.version
+            ),
+            None,
+        )
+        .await;
+
+    execute_script_edit_tier2(runner, origin, progress_id, script, changes, &[]).await
+}
+
+async fn execute_script_edit_tier2(
+    runner: &Arc<Runner>,
+    origin: &OriginRef,
+    progress_id: i32,
+    script: &ScriptRow,
+    changes: &str,
+    approved_samples: &[ContextSampleMessage],
+) -> Result<()> {
     let limits = runner.sandbox_limits(runner.config.script_job_timeout_secs);
-    match revise_existing_script(
+    match revise_existing_script_with_samples(
         &runner.db,
         &runner.llm,
         Some(runner.tg.clone()),
         script.id,
         changes,
-        replied_msg,
+        None,
+        approved_samples,
         &limits,
         runner.config.harness_max_attempts,
     )
     .await
     {
         Ok(res) => {
+            let sample_note = if approved_samples.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} sanitized sample(s)", approved_samples.len())
+            };
             let body = format!(
                 "✅ <b>Draft ready: <code>{}</code> v{}</b>\n\
-                Runner: <code>{}</code>{} · Harness: {}\n\n\
+                Runner: <code>{}</code>{} · Harness: {}{sample_note}\n\n\
                 {}",
                 escape_html(&res.script.name),
                 res.script.version,
@@ -1895,6 +2042,121 @@ async fn handle_control_callback(
                                 .await;
                         }
                     }
+                }
+            }
+        }
+        ["edit", action @ ("ok" | "okctx"), cid_s] => {
+            let Ok(cid) = cid_s.parse::<i64>() else {
+                return;
+            };
+            let Ok(Some(conf)) = runner.db.get_confirmation(cid).await else {
+                runner
+                    .control_bot
+                    .answer_callback(cb_id, Some("Edit request not found"))
+                    .await;
+                return;
+            };
+            if conf.status != "pending" {
+                runner
+                    .control_bot
+                    .answer_callback(cb_id, Some("Already processed"))
+                    .await;
+                return;
+            }
+            let _ = runner.db.resolve_confirmation(cid, "approved").await;
+            let Ok(payload) = serde_json::from_str::<PendingScriptEditPayload>(&conf.payload_json)
+            else {
+                runner
+                    .control_bot
+                    .answer_callback(cb_id, Some("Invalid edit payload"))
+                    .await;
+                return;
+            };
+            let Ok(Some(script)) = runner.db.get_script(conf.script_id).await else {
+                runner
+                    .control_bot
+                    .answer_callback(cb_id, Some("Script not found"))
+                    .await;
+                return;
+            };
+            let approved_samples = if *action == "okctx" {
+                payload.samples.as_slice()
+            } else {
+                &[]
+            };
+            runner
+                .control_bot
+                .answer_callback(cb_id, Some("Revising with Tier 2 (Anthropic)..."))
+                .await;
+            let status_text = if approved_samples.is_empty() {
+                format!(
+                    "⏳ <b>Revising <code>{}</code> (v{}) with Tier 2 (Anthropic) without chat samples...</b>",
+                    escape_html(&script.name),
+                    script.version
+                )
+            } else {
+                format!(
+                    "⏳ <b>Revising <code>{}</code> (v{}) with Tier 2 (Anthropic) using {} approved sanitized sample(s)...</b>",
+                    escape_html(&script.name),
+                    script.version,
+                    approved_samples.len()
+                )
+            };
+            let progress_id = if let Some(mid) = msg_id.or(conf.control_msg_id.map(|m| m as i32)) {
+                let _ = runner
+                    .control_bot
+                    .edit(
+                        ControlTopic::Proposals,
+                        mid,
+                        Some(&payload.origin),
+                        &status_text,
+                        None,
+                    )
+                    .await;
+                mid
+            } else {
+                match runner
+                    .control_bot
+                    .send(
+                        ControlTopic::Proposals,
+                        Some(&payload.origin),
+                        &status_text,
+                        None,
+                    )
+                    .await
+                {
+                    Ok(mid) => mid,
+                    Err(_) => return,
+                }
+            };
+            let _ = execute_script_edit_tier2(
+                runner,
+                &payload.origin,
+                progress_id,
+                &script,
+                &payload.instruction,
+                approved_samples,
+            )
+            .await;
+        }
+        ["edit", "cancel", cid_s] => {
+            if let Ok(cid) = cid_s.parse::<i64>() {
+                let _ = runner.db.resolve_confirmation(cid, "cancelled").await;
+                runner
+                    .control_bot
+                    .answer_callback(cb_id, Some("Edit cancelled"))
+                    .await;
+                if let Some(mid) = msg_id {
+                    let _ = runner
+                        .control_bot
+                        .edit(
+                            ControlTopic::Proposals,
+                            mid,
+                            None,
+                            "✖️ Script edit cancelled (zero messages sent to Anthropic).",
+                            None,
+                        )
+                        .await;
                 }
             }
         }

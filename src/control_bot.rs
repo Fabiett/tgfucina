@@ -2,7 +2,7 @@ use crate::db::{ControlBotTopicRow, Db};
 use crate::format::escape_html;
 use crate::tg::bot_api::{build_telegram_origin_url, BotApiClient, BotUpdate, InlineKeyboard};
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -77,7 +77,7 @@ impl ControlTopic {
 }
 
 /// Originating chat/topic/message reference included on every Control Bot message.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OriginRef {
     pub chat_id: i64,
     pub thread_id: Option<i64>,

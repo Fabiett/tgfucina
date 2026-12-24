@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 struct OpenAiRequest {
     model: String,
     messages: Vec<OpenAiMessage>,
-    temperature: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     max_tokens: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
@@ -101,7 +102,7 @@ pub async fn complete(
     let mut payload = OpenAiRequest {
         model: model.to_string(),
         messages,
-        temperature: req.temperature,
+        temperature: Some(req.temperature),
         max_tokens: req.max_output_tokens,
         response_format: if use_json_response_format {
             Some(ResponseFormat {
@@ -115,7 +116,7 @@ pub async fn complete(
 
     let (mut status, mut body) = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
 
-    // Fallback if a provider rejects `response_format` or `reasoning_effort` with HTTP 400
+    // Fallback if a provider rejects `response_format`, `reasoning_effort`, or `temperature` with HTTP 400
     if status == 400 {
         let lower = body.to_lowercase();
         let mut adjusted = false;
@@ -127,11 +128,15 @@ pub async fn complete(
             payload.reasoning_effort = None;
             adjusted = true;
         }
+        if payload.temperature.is_some() && lower.contains("temperature") {
+            payload.temperature = None;
+            adjusted = true;
+        }
         if adjusted {
             tracing::warn!(
                 provider = provider_name,
                 model,
-                "Provider rejected optional request field (response_format/reasoning_effort); retrying without it"
+                "Provider rejected optional request field (response_format/reasoning_effort/temperature); retrying without it"
             );
             let retry = send_chat_request(http, &url, api_key, is_openrouter, &payload).await?;
             status = retry.0;
